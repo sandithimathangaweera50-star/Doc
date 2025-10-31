@@ -1,0 +1,2885 @@
+const express = require('express');
+const cors = require('cors');
+const mysql = require('mysql2/promise');
+const argon2 = require('argon2');
+const jwt = require('jsonwebtoken');
+const multer = require('multer');
+require('dotenv').config();
+
+const app = express();
+const PORT = process.env.PORT || process.env.API_PORT || 3001;
+
+// Configure multer for file uploads
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 100 * 1024 * 1024 // 100MB limit for video files
+  }
+});
+
+// Early CORS headers and fast OPTIONS short-circuit
+app.use((req, res, next) => {
+  const origin = req.headers.origin || '';
+  const allowedPatterns = [
+    /^https?:\/\/lolc-app\.deltadevelops\.com$/,
+    /^https?:\/\/lolc-api\.deltadevelops\.com$/,
+    /^http:\/\/localhost:(5173|3000)$/
+  ];
+  if (origin && allowedPatterns.some((re) => re.test(origin))) {
+    res.header('Access-Control-Allow-Origin', origin);
+    res.header('Vary', 'Origin');
+    res.header('Access-Control-Allow-Credentials', 'true');
+    res.header('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
+    res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    // Cache preflight for 10 minutes to avoid repeated OPTIONS
+    res.header('Access-Control-Max-Age', '600');
+  }
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
+  next();
+});
+
+// Middleware - CORS configuration for hosting (fallback)
+app.use(cors({
+  origin: function (origin, callback) {
+    // Allow requests with no origin (like mobile apps or curl requests)
+    if (!origin) return callback(null, true);
+
+    // Allow localhost origins for development
+    if (origin.startsWith('http://localhost:') || origin.startsWith('http://127.0.0.1:')) {
+      return callback(null, true);
+    }
+
+    // Allow common development ports
+    const allowedPorts = ['5173', '5174', '3000', '3001'];
+    const url = new URL(origin);
+    if (allowedPorts.includes(url.port)) {
+      return callback(null, true);
+    }
+
+    // Production domains - UPDATE THESE WITH YOUR ACTUAL DOMAINS
+    const allowedDomains = [
+      'https://lolc-app.deltadevelops.com',
+      'https://lolc-api.deltadevelops.com',
+      'https://lolcandord.deltadevelops.com',
+      'https://lolcandord-api.deltadevelops.com',
+      'https://lmsedu.deltadevelops.com',
+      'https://deltadevelops.com',
+      'https://app.deltadevelops.com',
+      'https://www.deltadevelops.com'
+    ];
+
+    // Check if origin matches allowed domains
+    if (allowedDomains.some(domain => origin.startsWith(domain))) {
+      return callback(null, true);
+    }
+
+    // For development, allow all origins
+    if (process.env.NODE_ENV !== 'production') {
+      return callback(null, true);
+    }
+
+    // In production, allow and rely on explicit headers above
+    callback(null, true);
+  },
+  credentials: true
+}));
+
+// Handle preflight requests explicitly to avoid 500s from hosting proxies
+app.options(/.*/, (req, res) => {
+  const origin = req.headers.origin || '';
+  res.header('Access-Control-Allow-Origin', origin);
+  res.header('Vary', 'Origin');
+  res.header('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
+  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.header('Access-Control-Allow-Credentials', 'true');
+  res.header('Access-Control-Max-Age', '600');
+  return res.sendStatus(204);
+});
+
+// Increase body parser limit to avoid proxy stalls on POST
+app.use(express.json({ limit: '1mb' }));
+app.use(express.urlencoded({ extended: true }));
+
+// MySQL connection pool
+let db;
+
+async function initDB() {
+  try {
+    // Require database credentials in production
+    if (process.env.NODE_ENV === 'production') {
+      if (!process.env.DB_HOST || !process.env.DB_USER || !process.env.DB_PASSWORD || !process.env.DB_NAME) {
+        throw new Error('Database credentials must be configured via environment variables in production');
+      }
+    }
+
+    db = mysql.createPool({
+      host: process.env.DB_HOST || 'localhost',
+      port: parseInt(process.env.DB_PORT) || 3306,
+      user: process.env.DB_USER || 'root',
+      password: process.env.DB_PASSWORD || '',
+      database: process.env.DB_NAME || 'lolc',
+      waitForConnections: true,
+      connectionLimit: 20,
+      queueLimit: 0,
+      connectTimeout: 10000,
+      enableKeepAlive: true,
+      keepAliveInitialDelay: 10000
+    });
+
+    // Test connection
+    await db.execute('SELECT 1');
+  } catch (error) {
+    console.error('Database connection failed:', error);
+    // In production, don't exit the process, just log the error
+    if (process.env.NODE_ENV === 'production') {
+      console.error('Continuing without database connection in production mode');
+    } else {
+      process.exit(1);
+    }
+  }
+}
+
+// Helper function to execute queries
+async function executeQuery(query, params = []) {
+  try {
+    const [rows] = await db.execute(query, params);
+    return rows;
+  } catch (error) {
+    console.error('Database query error:', error);
+    throw error;
+  }
+}
+
+// Helper function to execute single query
+async function executeQuerySingle(query, params = []) {
+  const results = await executeQuery(query, params);
+  return results.length > 0 ? results[0] : null;
+}
+
+// Helper function to execute insert queries
+async function executeInsert(query, params = []) {
+  try {
+    const [result] = await db.execute(query, params);
+    return result.insertId;
+  } catch (error) {
+    console.error('Database insert error:', error);
+    throw error;
+  }
+}
+
+// Helper function to execute update queries
+async function executeUpdate(query, params = []) {
+  try {
+    const [result] = await db.execute(query, params);
+    return result;
+  } catch (error) {
+    console.error('Database update error:', error);
+    throw error;
+  }
+}
+
+// Helper function for safe JSON parsing
+function safeJSONParse(jsonString, defaultValue = []) {
+  if (!jsonString || typeof jsonString !== 'string' || jsonString.trim() === '') {
+    return defaultValue;
+  }
+  try {
+    return JSON.parse(jsonString);
+  } catch (error) {
+    console.warn('Failed to parse JSON:', jsonString, 'Error:', error.message);
+    return defaultValue;
+  }
+}
+
+// Authentication middleware
+const authenticateToken = async (req, res, next) => {
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.split(' ')[1];
+
+  if (!token) {
+    return res.status(401).json({ error: 'Access token required' });
+  }
+
+  try {
+    const decoded = jwt.verify(token, process.env.VITE_JWT_SECRET || 'fallback-secret-key');
+    req.user = decoded;
+    next();
+  } catch (error) {
+    return res.status(403).json({ error: 'Invalid or expired token' });
+  }
+};
+
+// Test endpoint
+app.get('/api/test', (req, res) => {
+  res.json({ message: 'API server is running!', timestamp: new Date() });
+});
+
+// Auth endpoints
+app.post('/api/auth/login', async (req, res) => {
+  const startedAt = Date.now();
+  const withTimeout = (p, ms) => Promise.race([
+    p,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('LOGIN_TIMEOUT')), ms))
+  ]);
+  try {
+    const { email, password } = req.body;
+
+    // Get user
+    const user = await withTimeout(executeQuerySingle(
+      'SELECT * FROM user_profiles WHERE email = ?',
+      [email]
+    ), 12000);
+
+    if (!user) {
+      // Return 200 with explicit message instead of 401
+      return res.json({ success: false, message: 'Incorrect username or password' });
+    }
+
+    // Verify password (argon2 only)
+    const hash = user.password_hash || '';
+    if (!hash.startsWith('$argon2')) {
+      return res.json({ success: false, message: 'Incorrect username or password' });
+    }
+    const isValid = await withTimeout(argon2.verify(hash, password), 12000);
+    if (!isValid) {
+      // Return 200 with explicit message instead of 401
+      return res.json({ success: false, message: 'Incorrect username or password' });
+    }
+
+    // Get user roles and permissions in a single round trip
+    const rolePermissionRows = await executeQuery(`
+      SELECT 
+        r.id                AS role_id,
+        r.name              AS role_name,
+        r.description       AS role_description,
+        r.level_id          AS role_level_id,
+        rl.level_number     AS role_level,
+        p.name              AS permission_name
+      FROM user_roles ur
+      JOIN roles r           ON r.id = ur.role_id
+      LEFT JOIN role_levels rl ON r.level_id = rl.id
+      LEFT JOIN role_permissions rp ON rp.role_id = r.id
+      LEFT JOIN permissions p      ON p.id = rp.permission_id
+      WHERE ur.user_id = ?
+    `, [user.id]);
+
+    // Build roles (unique) and permissions (unique) from one dataset
+    const roleIdToRole = new Map();
+    const permissionSet = new Set();
+    for (const row of rolePermissionRows) {
+      if (!roleIdToRole.has(row.role_id)) {
+        roleIdToRole.set(row.role_id, {
+          id: row.role_id,
+          name: row.role_name,
+          description: row.role_description,
+          level_id: row.role_level_id,
+          role_level: row.role_level
+        });
+      }
+      if (row.permission_name) {
+        permissionSet.add(row.permission_name);
+      }
+    }
+    const roles = Array.from(roleIdToRole.values());
+    const permissions = Array.from(permissionSet.values());
+
+    // Generate JWT token
+    const token = jwt.sign(
+      { userId: user.id, email: user.email },
+      process.env.VITE_JWT_SECRET || 'fallback-secret-key',
+      { expiresIn: '7d' }
+    );
+
+    res.json({
+      success: true,
+      data: {
+        user: {
+          id: user.id,
+          email: user.email,
+          full_name: user.full_name,
+          status: user.status
+        },
+        roles,
+        permissions,
+        token
+      }
+    });
+    const took = Date.now() - startedAt;
+  } catch (error) {
+    if (error && error.message === 'LOGIN_TIMEOUT') {
+      return res.status(504).json({ success: false, message: 'Login timed out, please try again' });
+    }
+    console.error('Login error:', error);
+    res.status(500).json({ error: 'Login failed' });
+  }
+});
+
+// POST /api/auth/logout - Logout user
+app.post('/api/auth/logout', authenticateToken, async (req, res) => {
+  try {
+    // For JWT tokens, logout is typically handled on the client side
+    // But we can provide a response to confirm the logout
+    res.json({
+      success: true,
+      message: 'Logged out successfully'
+    });
+  } catch (error) {
+    console.error('Logout error:', error);
+    res.status(500).json({ error: 'Logout failed' });
+  }
+});
+
+// GET /api/auth/verify - Verify JWT token
+app.get('/api/auth/verify', authenticateToken, async (req, res) => {
+  try {
+    // If we reach here, the token is valid (thanks to authenticateToken middleware)
+    const userId = req.user.userId;
+    
+    // Get user details
+    const user = await executeQuerySingle(
+      'SELECT id, email, full_name, status FROM user_profiles WHERE id = ?',
+      [userId]
+    );
+
+    if (!user) {
+      return res.status(404).json({ 
+        success: false, 
+        error: 'User not found' 
+      });
+    }
+
+    res.json({
+      success: true,
+      user: {
+        id: user.id,
+        email: user.email,
+        full_name: user.full_name,
+        status: user.status
+      }
+    });
+  } catch (error) {
+    console.error('Token verification error:', error);
+    res.status(403).json({ 
+      success: false, 
+      error: 'Token verification failed' 
+    });
+  }
+});
+
+// User endpoints
+app.get('/api/users', authenticateToken, async (req, res) => {
+  try {
+    const users = await executeQuery(`
+      SELECT u.id, u.email, u.created_at, u.full_name, u.status, u.last_login,
+             GROUP_CONCAT(r.name) as roles,
+             MAX(rl.level_number) as level,
+             MAX(rl.name) as level_name
+      FROM user_profiles u
+      LEFT JOIN user_roles ur ON u.id = ur.user_id
+      LEFT JOIN roles r ON ur.role_id = r.id
+      LEFT JOIN role_levels rl ON r.level_id = rl.id
+      GROUP BY u.id, u.email, u.created_at, u.full_name, u.status, u.last_login
+      ORDER BY u.created_at DESC
+    `);
+
+    res.json({ success: true, data: users });
+  } catch (error) {
+    console.error('Get users error:', error);
+    res.status(500).json({ error: 'Failed to get users' });
+  }
+});
+
+// POST /api/users - Create new user
+app.post('/api/users', authenticateToken, async (req, res) => {
+  try {
+    const { email, password, full_name, status = 'active', manager_id, branch, zone, employee_code, role } = req.body;
+    
+    // Note: level is automatically determined by the role, not set by user input
+    
+    // Hash password with argon2
+    const password_hash = await argon2.hash(password, {
+      type: argon2.argon2id,
+      timeCost: 2,
+      memoryCost: 19456,
+      parallelism: 1
+    });
+    const userId = `u${Date.now()}`;
+
+    await executeQuery(
+      'INSERT INTO user_profiles (id, email, password_hash, full_name, status, manager_id, branch, zone, employee_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [userId, email, password_hash, full_name, status, manager_id || null, branch || null, zone || null, employee_code || null]
+    );
+
+    // Assign role if provided (level is automatically determined by role)
+    if (role) {
+      const roleAssignmentId = `ur${Date.now()}`;
+      await executeQuery(
+        'INSERT INTO user_roles (id, user_id, role_id) VALUES (?, ?, ?)',
+        [roleAssignmentId, userId, role]
+      );
+    }
+
+    const user = await executeQuerySingle(`
+      SELECT u.id, u.email, u.created_at, u.full_name, u.status, u.last_login, u.manager_id, u.branch, u.zone, u.employee_code,
+             GROUP_CONCAT(r.name) as roles,
+             MAX(rl.level_number) as level,
+             MAX(rl.name) as level_name
+      FROM user_profiles u
+      LEFT JOIN user_roles ur ON u.id = ur.user_id
+      LEFT JOIN roles r ON ur.role_id = r.id
+      LEFT JOIN role_levels rl ON r.level_id = rl.id
+      WHERE u.id = ?
+      GROUP BY u.id, u.email, u.created_at, u.full_name, u.status, u.last_login, u.manager_id, u.branch, u.zone, u.employee_code
+    `, [userId]);
+    
+    res.status(201).json({ success: true, data: user });
+  } catch (error) {
+    console.error('Create user error:', error);
+    res.status(500).json({ error: 'Failed to create user', details: error.message });
+  }
+});
+
+// PUT /api/users/:id - Update user
+app.put('/api/users/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { email, full_name, status = 'active', manager_id, branch, zone, employee_code, role, password } = req.body;
+
+    // Update user profile
+    if (password) {
+      const password_hash = await argon2.hash(password, {
+        type: argon2.argon2id,
+        timeCost: 2,
+        memoryCost: 19456,
+        parallelism: 1
+      });
+      await executeQuery(
+        'UPDATE user_profiles SET email = ?, full_name = ?, status = ?, manager_id = ?, branch = ?, zone = ?, employee_code = ?, password_hash = ?, updated_at = NOW() WHERE id = ?',
+        [email, full_name, status, manager_id || null, branch || null, zone || null, employee_code || null, password_hash, id]
+      );
+    } else {
+      await executeQuery(
+        'UPDATE user_profiles SET email = ?, full_name = ?, status = ?, manager_id = ?, branch = ?, zone = ?, employee_code = ?, updated_at = NOW() WHERE id = ?',
+        [email, full_name, status, manager_id || null, branch || null, zone || null, employee_code || null, id]
+      );
+    }
+
+    // Update role if provided
+    if (role) {
+      // Remove existing roles
+      await executeQuery('DELETE FROM user_roles WHERE user_id = ?', [id]);
+      // Add new role
+      const roleAssignmentId = `ur${Date.now()}`;
+      await executeQuery(
+        'INSERT INTO user_roles (id, user_id, role_id) VALUES (?, ?, ?)',
+        [roleAssignmentId, id, role]
+      );
+    }
+
+    const user = await executeQuerySingle(`
+      SELECT u.id, u.email, u.created_at, u.full_name, u.status, u.last_login, u.manager_id, u.branch, u.zone, u.employee_code,
+             GROUP_CONCAT(r.name) as roles,
+             MAX(rl.level_number) as level,
+             MAX(rl.name) as level_name
+      FROM user_profiles u
+      LEFT JOIN user_roles ur ON u.id = ur.user_id
+      LEFT JOIN roles r ON ur.role_id = r.id
+      LEFT JOIN role_levels rl ON r.level_id = rl.id
+      WHERE u.id = ?
+      GROUP BY u.id, u.email, u.created_at, u.full_name, u.status, u.last_login, u.manager_id, u.branch, u.zone, u.employee_code
+    `, [id]);
+
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    res.json({ success: true, data: user });
+  } catch (error) {
+    console.error('Update user error:', error);
+    res.status(500).json({ error: 'Failed to update user', details: error.message });
+  }
+});
+
+// DELETE /api/users/:id - Delete user
+app.delete('/api/users/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    // Check if user is referenced by other users as manager
+    const managedUsers = await executeQuery('SELECT COUNT(*) as count FROM user_profiles WHERE manager_id = ?', [id]);
+    if (managedUsers[0].count > 0) {
+      return res.status(400).json({ error: 'Cannot delete user who is managing other users' });
+    }
+
+    // Delete user roles first (due to foreign key constraint)
+    await executeQuery('DELETE FROM user_roles WHERE user_id = ?', [id]);
+    
+    // Delete user
+    await executeQuery('DELETE FROM user_profiles WHERE id = ?', [id]);
+
+    res.json({ success: true, message: 'User deleted successfully' });
+  } catch (error) {
+    console.error('Delete user error:', error);
+    res.status(500).json({ error: 'Failed to delete user' });
+  }
+});
+
+// PUT /api/users/:id/password - Update user password
+app.put('/api/users/:id/password', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { password } = req.body;
+
+    const password_hash = await argon2.hash(password, {
+      type: argon2.argon2id,
+      timeCost: 2,
+      memoryCost: 19456,
+      parallelism: 1
+    });
+    await executeQuery(
+      'UPDATE user_profiles SET password_hash = ?, updated_at = NOW() WHERE id = ?',
+      [password_hash, id]
+    );
+
+    res.json({ success: true, message: 'Password updated successfully' });
+  } catch (error) {
+    console.error('Update password error:', error);
+    res.status(500).json({ error: 'Failed to update password' });
+  }
+});
+
+// POST /api/users/:id/roles - Assign role to user
+app.post('/api/users/:id/roles', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { role_id } = req.body;
+    const assigned_by = req.user.userId;
+
+    const userRoleId = `ur${Date.now()}`;
+    await executeQuery(
+      'INSERT INTO user_roles (id, user_id, role_id, assigned_by) VALUES (?, ?, ?, ?)',
+      [userRoleId, id, role_id, assigned_by]
+    );
+
+    res.json({ success: true, message: 'Role assigned successfully' });
+  } catch (error) {
+    console.error('Assign role error:', error);
+    res.status(500).json({ error: 'Failed to assign role' });
+  }
+});
+
+// DELETE /api/users/:id/roles/:roleId - Remove role from user
+app.delete('/api/users/:id/roles/:roleId', authenticateToken, async (req, res) => {
+  try {
+    const { id, roleId } = req.params;
+
+    await executeQuery('DELETE FROM user_roles WHERE user_id = ? AND role_id = ?', [id, roleId]);
+
+    res.json({ success: true, message: 'Role removed successfully' });
+  } catch (error) {
+    console.error('Remove role error:', error);
+    res.status(500).json({ error: 'Failed to remove role' });
+  }
+});
+
+// Role endpoints
+app.get('/api/roles', authenticateToken, async (req, res) => {
+  try {
+    const roles = await executeQuery(`
+      SELECT r.*, 
+             rl.level_number as role_level,
+             rl.name as level_name,
+             COUNT(DISTINCT rp.permission_id) as permission_count,
+             COUNT(DISTINCT ur.user_id) as user_count
+      FROM roles r
+      LEFT JOIN role_levels rl ON r.level_id = rl.id
+      LEFT JOIN role_permissions rp ON r.id = rp.role_id
+      LEFT JOIN user_roles ur ON r.id = ur.role_id
+      GROUP BY r.id, r.name, r.description, r.level_id, r.is_system_role, r.created_at, r.updated_at, rl.level_number, rl.name
+      ORDER BY rl.level_number DESC, r.name
+    `);
+
+    res.json({ success: true, data: roles });
+  } catch (error) {
+    console.error('Get roles error:', error);
+    res.status(500).json({ error: 'Failed to get roles' });
+  }
+});
+
+// GET /api/roles/:id/permissions - Get permissions for a specific role
+app.get('/api/roles/:id/permissions', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    const permissions = await executeQuery(`
+      SELECT p.*
+      FROM permissions p
+      JOIN role_permissions rp ON p.id = rp.permission_id
+      WHERE rp.role_id = ?
+      ORDER BY p.category, p.name
+    `, [id]);
+
+    res.json({ success: true, data: permissions });
+  } catch (error) {
+    console.error('Get role permissions error:', error);
+    res.status(500).json({ error: 'Failed to get role permissions' });
+  }
+});
+
+app.post('/api/roles', authenticateToken, async (req, res) => {
+  try {
+    const { name, description, level_id, permissions } = req.body;
+    const roleId = `r${Date.now()}`;
+
+    // Create role
+    await executeQuery(
+      'INSERT INTO roles (id, name, description, level_id, is_system_role) VALUES (?, ?, ?, ?, false)',
+      [roleId, name, description, level_id]
+    );
+
+    // Add permissions if provided
+    if (permissions && Array.isArray(permissions) && permissions.length > 0) {
+      for (let i = 0; i < permissions.length; i++) {
+        const permissionId = permissions[i];
+        try {
+          // Use simple sequential ID pattern like in the database
+          const permissionLinkId = `rp${String(Date.now()).slice(-6)}${i}`;
+          
+          await executeQuery(
+            'INSERT INTO role_permissions (id, role_id, permission_id, created_at) VALUES (?, ?, ?, NOW())',
+            [permissionLinkId, roleId, permissionId]
+          );
+        } catch (permError) {
+          console.error('Error linking permission:', permissionId, permError);
+        }
+      }
+    }
+
+    // Return created role
+    const role = await executeQuerySingle(`
+      SELECT r.*, rl.level_number as role_level
+      FROM roles r
+      LEFT JOIN role_levels rl ON r.level_id = rl.id
+      WHERE r.id = ?
+    `, [roleId]);
+
+    res.json({ success: true, data: role });
+  } catch (error) {
+    console.error('Create role error:', error);
+    res.status(500).json({ error: 'Failed to create role' });
+  }
+});
+
+// PUT /api/roles/:id - Update role
+app.put('/api/roles/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, description, level_id, permissions } = req.body;
+
+    // Update role
+    await executeQuery(
+      'UPDATE roles SET name = ?, description = ?, level_id = ?, updated_at = NOW() WHERE id = ?',
+      [name, description, level_id, id]
+    );
+
+    // Update permissions
+    if (permissions && Array.isArray(permissions)) {
+      // Remove existing permissions
+      await executeQuery('DELETE FROM role_permissions WHERE role_id = ?', [id]);
+      
+      // Add new permissions
+      for (const permissionId of permissions) {
+        const permissionLinkId = `rp${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+        await executeQuery(
+          'INSERT INTO role_permissions (id, role_id, permission_id) VALUES (?, ?, ?)',
+          [permissionLinkId, id, permissionId]
+        );
+      }
+    }
+
+    // Return updated role
+    const role = await executeQuerySingle(`
+      SELECT r.*, rl.level_number as role_level
+      FROM roles r
+      LEFT JOIN role_levels rl ON r.level_id = rl.id
+      WHERE r.id = ?
+    `, [id]);
+
+    res.json({ success: true, data: role });
+  } catch (error) {
+    console.error('Update role error:', error);
+    res.status(500).json({ error: 'Failed to update role' });
+  }
+});
+
+// DELETE /api/roles/:id - Delete role
+app.delete('/api/roles/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    // Check if role is in use
+    const usersWithRole = await executeQuery('SELECT COUNT(*) as count FROM user_roles WHERE role_id = ?', [id]);
+    if (usersWithRole[0].count > 0) {
+      return res.status(400).json({ error: 'Cannot delete role that is assigned to users' });
+    }
+
+    // Delete role permissions first
+    await executeQuery('DELETE FROM role_permissions WHERE role_id = ?', [id]);
+    
+    // Delete role
+    await executeQuery('DELETE FROM roles WHERE id = ?', [id]);
+
+    res.json({ success: true, message: 'Role deleted successfully' });
+  } catch (error) {
+    console.error('Delete role error:', error);
+    res.status(500).json({ error: 'Failed to delete role' });
+  }
+});
+
+// Permission endpoints
+app.get('/api/permissions', authenticateToken, async (req, res) => {
+  try {
+    const permissions = await executeQuery('SELECT * FROM permissions ORDER BY category, name');
+    res.json({ success: true, data: permissions });
+  } catch (error) {
+    console.error('Get permissions error:', error);
+    res.status(500).json({ error: 'Failed to get permissions' });
+  }
+});
+
+// Role Level endpoints
+app.get('/api/role-levels', authenticateToken, async (req, res) => {
+  try {
+    const levels = await executeQuery(`
+      SELECT rl.*, 
+             COUNT(r.id) as role_count
+      FROM role_levels rl
+      LEFT JOIN roles r ON rl.id = r.level_id
+      GROUP BY rl.id, rl.level_number, rl.name, rl.description, rl.created_at, rl.updated_at
+      ORDER BY rl.level_number
+    `);
+    res.json({ success: true, data: levels });
+  } catch (error) {
+    console.error('Get role levels error:', error);
+    res.status(500).json({ error: 'Failed to get role levels' });
+  }
+});
+
+app.post('/api/role-levels', authenticateToken, async (req, res) => {
+  try {
+    const { level_number, name, description } = req.body;
+    const levelId = `rl${Date.now()}`;
+
+    await executeQuery(
+      'INSERT INTO role_levels (id, level_number, name, description) VALUES (?, ?, ?, ?)',
+      [levelId, level_number, name, description]
+    );
+
+    const level = await executeQuerySingle('SELECT * FROM role_levels WHERE id = ?', [levelId]);
+    res.json({ success: true, data: level });
+  } catch (error) {
+    console.error('Create role level error:', error);
+    res.status(500).json({ error: 'Failed to create role level' });
+  }
+});
+
+// PUT /api/role-levels/:id - Update role level
+app.put('/api/role-levels/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { level_number, name, description } = req.body;
+
+    // Build update query dynamically based on provided fields
+    const updateFields = [];
+    const params = [];
+
+    if (level_number !== undefined) {
+      updateFields.push('level_number = ?');
+      params.push(level_number);
+    }
+    if (name !== undefined) {
+      updateFields.push('name = ?');
+      params.push(name);
+    }
+    if (description !== undefined) {
+      updateFields.push('description = ?');
+      params.push(description);
+    }
+
+    if (updateFields.length > 0) {
+      updateFields.push('updated_at = NOW()');
+      await executeQuery(
+        `UPDATE role_levels SET ${updateFields.join(', ')} WHERE id = ?`,
+        [...params, id]
+      );
+    }
+
+    const level = await executeQuerySingle('SELECT * FROM role_levels WHERE id = ?', [id]);
+    if (!level) {
+      return res.status(404).json({ error: 'Role level not found' });
+    }
+
+    res.json({ success: true, data: level });
+  } catch (error) {
+    console.error('Update role level error:', error);
+    res.status(500).json({ error: 'Failed to update role level' });
+  }
+});
+
+// DELETE /api/role-levels/:id - Delete role level
+app.delete('/api/role-levels/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    // Check if role level is in use by any roles
+    const rolesWithLevel = await executeQuery('SELECT COUNT(*) as count FROM roles WHERE level_id = ?', [id]);
+    if (rolesWithLevel[0].count > 0) {
+      return res.status(400).json({ error: 'Cannot delete role level that is assigned to roles' });
+    }
+
+    await executeQuery('DELETE FROM role_levels WHERE id = ?', [id]);
+
+    res.json({ success: true, message: 'Role level deleted successfully' });
+  } catch (error) {
+    console.error('Delete role level error:', error);
+    res.status(500).json({ error: 'Failed to delete role level' });
+  }
+});
+
+// GET /api/content - Get content with filtering
+app.get('/api/content', authenticateToken, async (req, res) => {
+  try {
+    const { user_level = 10, type, category_id, featured, status = 'published', search, show_blacklisted = 'false', date_from, date_to } = req.query;
+    const userId = req.user.userId;
+
+
+    // Get user's zone IDs
+    const userZones = await executeQuery(`
+      SELECT zone_id FROM user_zones WHERE user_id = ?
+    `, [userId]);
+    const zoneIds = userZones.map(uz => uz.zone_id);
+
+    // Build query with filtering using content_zones many-to-many relationship
+    let query = `
+      SELECT DISTINCT c.*, cc.name as category_name, cc.description as category_description,
+             up.full_name as creator_name, up.email as creator_email,
+             GROUP_CONCAT(DISTINCT z.id) as zone_ids,
+             GROUP_CONCAT(DISTINCT z.name) as zone_names,
+             GROUP_CONCAT(DISTINCT z.description) as zone_descriptions
+      FROM content_items c
+      LEFT JOIN content_categories cc ON c.category_id = cc.id
+      LEFT JOIN user_profiles up ON c.created_by = up.id
+      LEFT JOIN content_zones cz ON c.id = cz.content_id
+      LEFT JOIN zones z ON cz.zone_id = z.id
+      WHERE c.status = ?
+    `;
+    const params = [status];
+
+    // Add level filtering
+    if (user_level) {
+      query += ` AND c.required_level <= ?`;
+      params.push(parseInt(user_level));
+    }
+
+    // Add zone filtering - user must have access to the content's zones
+    if (zoneIds.length > 0) {
+      query += ` AND (NOT EXISTS (SELECT 1 FROM content_zones WHERE content_id = c.id) OR 
+                     EXISTS (SELECT 1 FROM content_zones WHERE content_id = c.id AND zone_id IN (${zoneIds.map(() => '?').join(',')})))`;
+      params.push(...zoneIds);
+    } else {
+      // If user has no zones, only show content with no zone assignments
+      query += ` AND NOT EXISTS (SELECT 1 FROM content_zones WHERE content_id = c.id)`;
+    }
+
+    // Add type filtering
+    if (type) {
+      query += ` AND c.type = ?`;
+      params.push(type);
+    }
+
+    // Add category filtering
+    if (category_id) {
+      query += ` AND c.category_id = ?`;
+      params.push(category_id);
+    }
+
+    // Add featured filtering
+    if (featured !== undefined && featured !== '') {
+      query += ` AND c.featured = ?`;
+      params.push(featured === 'true' ? 1 : 0);
+    }
+
+    // Add blacklist filtering
+    if (show_blacklisted === 'false') {
+      query += ` AND (c.blacklisted = FALSE OR c.blacklisted IS NULL)`;
+    }
+
+    // Add search filtering
+    if (search) {
+      query += ` AND (c.title LIKE ? OR c.description LIKE ? OR c.content_text LIKE ?)`;
+      const searchTerm = `%${search}%`;
+      params.push(searchTerm, searchTerm, searchTerm);
+    }
+
+    // Add date filtering
+    if (date_from) {
+      query += ` AND c.created_at >= ?`;
+      params.push(date_from);
+    }
+
+    if (date_to) {
+      query += ` AND c.created_at <= ?`;
+      // Add 23:59:59 to include the entire day
+      params.push(date_to + ' 23:59:59');
+    }
+
+    query += ` GROUP BY c.id ORDER BY c.featured DESC, c.created_at DESC`;
+
+    const rows = await executeQuery(query, params);
+
+    // Transform the data to handle multiple zones
+    const content = rows.map(item => {
+      // Parse zone data
+      let zones = [];
+      if (item.zone_ids && item.zone_names) {
+        const zoneIds = item.zone_ids.split(',');
+        const zoneNames = item.zone_names.split(',');
+        const zoneDescriptions = item.zone_descriptions ? item.zone_descriptions.split(',') : [];
+        
+        zones = zoneIds.map((id, index) => ({
+          id: id,
+          name: zoneNames[index] || '',
+          description: zoneDescriptions[index] || ''
+        }));
+      }
+
+      return {
+        id: item.id,
+        title: item.title,
+        description: item.description,
+        content_text: item.content_text,
+        content_url: item.content_url,
+        type: item.type,
+        category_id: item.category_id,
+        zone_id: zones.length > 0 ? zones[0].id : null, // For backward compatibility
+        category: item.category_id ? {
+          id: item.category_id,
+          name: item.category_name,
+          description: item.category_description,
+          created_at: item.created_at,
+          updated_at: item.updated_at
+        } : null,
+        zone: zones.length > 0 ? zones[0] : null, // For backward compatibility
+        zones: zones, // New field for multiple zones
+        required_level: item.required_level,
+        featured: Boolean(item.featured),
+        status: item.status,
+        tags: safeJSONParse(item.tags, []),
+        estimated_read_time: item.estimated_read_time,
+        file_size: item.file_size,
+        mime_type: item.mime_type,
+        file_data: item.file_data,
+        file_name: item.file_name,
+        file_type: item.file_type,
+        blacklisted: Boolean(item.blacklisted),
+        blacklisted_by: item.blacklisted_by,
+        blacklisted_at: item.blacklisted_at,
+        blacklist_reason: item.blacklist_reason,
+        created_by: item.created_by,
+        creator_name: item.creator_name || (item.created_by ? `User ${item.created_by}` : 'System'),
+        creator_email: item.creator_email,
+        updated_by: item.updated_by,
+        created_at: item.created_at,
+        updated_at: item.updated_at,
+        view_count: 0
+      };
+    });
+
+    res.json(content);
+  } catch (error) {
+    console.error('Error fetching content:', error);
+    console.error('Error stack:', error.stack);
+    res.status(500).json({ error: 'Failed to fetch content' });
+  }
+});
+
+// POST /api/content - Create new content
+app.post('/api/content', upload.single('file'), async (req, res) => {
+  try {
+    const {
+      title,
+      description,
+      content_text,
+      content_url,
+      type,
+      category_id,
+      zone_id,
+      zone_ids, // Support multiple zones
+      required_level,
+      featured = false,
+      status = 'published',
+      tags,
+      estimated_read_time,
+      file_size,
+      mime_type,
+      created_by = 'system'
+    } = req.body;
+
+    // Generate a unique ID
+    const contentId = `content${Date.now()}`;
+
+    // Parse zone_ids if it's a JSON string
+    let parsedZoneIds = zone_ids;
+    if (typeof zone_ids === 'string') {
+      try {
+        parsedZoneIds = JSON.parse(zone_ids);
+      } catch (e) {
+        console.error('Error parsing zone_ids JSON:', e);
+        parsedZoneIds = [];
+      }
+    }
+
+    // Handle file data if uploaded
+    let finalFileSize = file_size || null;
+    let finalMimeType = mime_type || null;
+    let file_data = null;
+    let file_name = null;
+    let file_type = null;
+
+    if (req.file) {
+      finalFileSize = req.file.size;
+      finalMimeType = req.file.mimetype;
+      file_data = req.file.buffer;
+      file_name = req.file.originalname;
+      file_type = req.file.mimetype.split('/')[0]; // 'image', 'video', etc.
+    }
+
+    // Insert the content (without zone_id since we use content_zones table)
+    await executeQuery(`
+      INSERT INTO content_items
+      (id, title, description, content_text, content_url, type, category_id, required_level, featured, status, tags, estimated_read_time, file_size, mime_type, file_data, file_name, file_type, created_by, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())
+    `, [
+      contentId,
+      title,
+      description || null,
+      content_text || null,
+      content_url || null,
+      type,
+      category_id || null,
+      required_level || 1,
+      featured === 'true' || featured === true ? 1 : 0,
+      status,
+      tags ? (typeof tags === 'string' ? tags : JSON.stringify(tags)) : null,
+      estimated_read_time ? parseInt(estimated_read_time) : null,
+      finalFileSize,
+      finalMimeType,
+      file_data,
+      file_name,
+      file_type,
+      created_by
+    ]);
+
+    // Handle multiple zones assignment
+    const zonesToAssign = parsedZoneIds && Array.isArray(parsedZoneIds) && parsedZoneIds.length > 0 ? parsedZoneIds : (zone_id ? [zone_id] : []);
+    
+    if (zonesToAssign.length > 0) {
+      for (let i = 0; i < zonesToAssign.length; i++) {
+        const zoneIdToAssign = zonesToAssign[i];
+        
+        if (zoneIdToAssign && zoneIdToAssign.trim()) {
+          // Generate unique ID with index to avoid conflicts
+          const contentZoneId = `cz_${Date.now()}_${i}_${Math.random().toString(36).substr(2, 9)}`;
+          
+          try {
+            const insertQuery = 'INSERT INTO content_zones (id, content_id, zone_id) VALUES (?, ?, ?)';
+            const insertParams = [contentZoneId, contentId, zoneIdToAssign.trim()];
+            
+            await executeQuery(insertQuery, insertParams);
+            
+          } catch (error) {
+            console.error(`Error assigning content to zone ${zoneIdToAssign}:`, error);
+            // Don't throw here, continue with other zones
+          }
+        }
+      }
+    }
+
+    // Get the created content with zones
+    const rows = await executeQuery(`
+      SELECT c.*, cc.name as category_name, cc.description as category_description,
+             up.full_name as creator_name, up.email as creator_email,
+             GROUP_CONCAT(DISTINCT cz_zones.id) as all_zone_ids,
+             GROUP_CONCAT(DISTINCT cz_zones.name) as all_zone_names,
+             GROUP_CONCAT(DISTINCT cz_zones.description) as all_zone_descriptions
+      FROM content_items c
+      LEFT JOIN content_categories cc ON c.category_id = cc.id
+      LEFT JOIN user_profiles up ON c.created_by = up.id
+      LEFT JOIN content_zones cz ON c.id = cz.content_id
+      LEFT JOIN zones cz_zones ON cz.zone_id = cz_zones.id
+      WHERE c.id = ?
+      GROUP BY c.id
+    `, [contentId]);
+
+    if (rows.length === 0) {
+      throw new Error('Failed to retrieve created content');
+    }
+
+    const item = rows[0];
+    
+    // Parse zone data
+    let zones = [];
+    if (item.all_zone_ids && item.all_zone_names) {
+      const zoneIds = item.all_zone_ids.split(',');
+      const zoneNames = item.all_zone_names.split(',');
+      const zoneDescriptions = item.all_zone_descriptions ? item.all_zone_descriptions.split(',') : [];
+      
+      zones = zoneIds.map((id, index) => ({
+        id: id,
+        name: zoneNames[index] || '',
+        description: zoneDescriptions[index] || ''
+      }));
+    }
+
+    const content = {
+      id: item.id,
+      title: item.title,
+      description: item.description,
+      content_text: item.content_text,
+      content_url: item.content_url,
+      type: item.type,
+      category_id: item.category_id,
+      zone_id: zones.length > 0 ? zones[0].id : null, // For backward compatibility
+      category: item.category_id ? {
+        id: item.category_id,
+        name: item.category_name,
+        description: item.category_description,
+        created_at: item.created_at,
+        updated_at: item.updated_at
+      } : null,
+      zone: zones.length > 0 ? zones[0] : null, // For backward compatibility
+      zones: zones, // New field for multiple zones
+      required_level: item.required_level,
+      featured: Boolean(item.featured),
+      status: item.status,
+      tags: safeJSONParse(item.tags, []),
+      estimated_read_time: item.estimated_read_time,
+      file_size: item.file_size,
+      mime_type: item.mime_type,
+      file_data: item.file_data,
+      file_name: item.file_name,
+      file_type: item.file_type,
+      blacklisted: Boolean(item.blacklisted),
+      blacklisted_by: item.blacklisted_by,
+      blacklisted_at: item.blacklisted_at,
+      blacklist_reason: item.blacklist_reason,
+      created_by: item.created_by,
+      creator_name: item.creator_name || (item.created_by ? `User ${item.created_by}` : 'System'),
+      creator_email: item.creator_email,
+      updated_by: item.updated_by,
+      created_at: item.created_at,
+      updated_at: item.updated_at,
+      view_count: 0
+    };
+
+    res.status(201).json(content);
+  } catch (error) {
+    console.error('Error creating content:', error);
+    console.error('Error stack:', error.stack);
+    res.status(500).json({ error: 'Failed to create content', details: error.message });
+  }
+});
+
+// PUT /api/content/:id - Update content
+app.put('/api/content/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const updates = req.body;
+
+    // Build update query dynamically
+    const updateFields = [];
+    const params = [];
+
+    if (updates.title !== undefined) {
+      updateFields.push('title = ?');
+      params.push(updates.title);
+    }
+    if (updates.description !== undefined) {
+      updateFields.push('description = ?');
+      params.push(updates.description);
+    }
+    if (updates.content_text !== undefined) {
+      updateFields.push('content_text = ?');
+      params.push(updates.content_text);
+    }
+    if (updates.type !== undefined) {
+      const [typeRows] = await db.execute('SELECT id FROM content_types WHERE name = ?', [updates.type]);
+      if (typeRows.length > 0) {
+        updateFields.push('type_id = ?');
+        params.push(typeRows[0].id);
+      }
+    }
+    if (updates.category_id !== undefined) {
+      updateFields.push('category_id = ?');
+      params.push(updates.category_id);
+    }
+    if (updates.required_level !== undefined) {
+      updateFields.push('required_level = ?');
+      params.push(updates.required_level);
+    }
+    if (updates.featured !== undefined) {
+      updateFields.push('featured = ?');
+      params.push(updates.featured);
+    }
+    if (updates.status !== undefined) {
+      updateFields.push('status = ?');
+      params.push(updates.status);
+    }
+    if (updates.tags !== undefined) {
+      updateFields.push('tags = ?');
+      params.push(JSON.stringify(updates.tags));
+    }
+
+    if (updateFields.length > 0) {
+      updateFields.push('updated_at = NOW()');
+      await db.execute(`
+        UPDATE content_items SET ${updateFields.join(', ')} WHERE id = ?
+      `, [...params, id]);
+    }
+
+    // Get updated content
+    const [rows] = await db.execute(`
+      SELECT c.*, cc.name as category_name, ct.name as type_name
+      FROM content_items c
+      LEFT JOIN content_categories cc ON c.category_id = cc.id
+      LEFT JOIN content_types ct ON c.type_id = ct.id
+      WHERE c.id = ?
+    `, [id]);
+
+    if (rows.length === 0) {
+      return res.status(404).json({ error: 'Content not found' });
+    }
+
+    const item = rows[0];
+    const content = {
+      id: item.id,
+      title: item.title,
+      description: item.description,
+      content_text: item.content_text,
+      content_url: item.content_url,
+      type: item.type_name || item.type_id,
+      category_id: item.category_id,
+      category: item.category_id ? {
+        id: item.category_id,
+        name: item.category_name,
+        description: null,
+        created_at: item.created_at,
+        updated_at: item.updated_at
+      } : undefined,
+      required_level: item.required_level,
+      featured: item.featured,
+      status: item.status,
+      tags: safeJSONParse(item.tags, []),
+      estimated_read_time: item.estimated_read_time,
+      file_size: item.file_size,
+      mime_type: item.mime_type,
+      created_by: item.created_by,
+      updated_by: item.updated_by,
+      created_at: item.created_at,
+      updated_at: item.updated_at,
+      view_count: 0
+    };
+
+    res.json(content);
+  } catch (error) {
+    console.error('Error updating content:', error);
+    res.status(500).json({ error: 'Failed to update content' });
+  }
+});
+
+// DELETE /api/content/:id - Delete content
+app.delete('/api/content/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const userId = req.user.userId;
+
+    // Get content details
+    const content = await executeQuerySingle(`
+      SELECT title, created_by FROM content_items WHERE id = ?
+    `, [id]);
+
+    if (!content) {
+      return res.status(404).json({ error: 'Content not found' });
+    }
+
+    // Check user permissions
+    const userPermissions = await executeQuery(`
+      SELECT DISTINCT p.name
+      FROM permissions p
+      JOIN role_permissions rp ON p.id = rp.permission_id
+      JOIN user_roles ur ON rp.role_id = ur.role_id
+      WHERE ur.user_id = ?
+    `, [userId]);
+
+    const hasDeletePermission = userPermissions.some(p => p.name === 'content.delete');
+
+    // Allow deletion if user has content.delete permission OR is the creator
+    if (!hasDeletePermission && content.created_by !== userId) {
+      return res.status(403).json({ error: 'Insufficient permissions to delete this content' });
+    }
+
+    // Log content deletion activity
+    try {
+      const activityType = hasDeletePermission ? 'content was deleted by authorized user' : 'content was deleted by its creator';
+      await executeInsert(`
+        INSERT INTO activity_logs (id, user_id, action, resource_type, resource_id, details, created_at)
+        VALUES (UUID(), ?, 'content_deletion', 'content', ?, ?, NOW())
+      `, [userId, id, JSON.stringify({
+        title: content.title,
+        action_type: activityType
+      })]);
+    } catch (activityError) {
+      console.warn('Failed to log content deletion activity:', activityError);
+    }
+
+    // Delete the content
+    await executeUpdate('DELETE FROM content_items WHERE id = ?', [id]);
+
+    res.json({ success: true, message: 'Content deleted successfully' });
+  } catch (error) {
+    console.error('Error deleting content:', error);
+    res.status(500).json({ error: 'Failed to delete content' });
+  }
+});
+
+// GET /api/content/:id/download - Download content file
+app.get('/api/content/:id/download', async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    const rows = await executeQuery(`
+      SELECT file_data, file_name, mime_type, title
+      FROM content_items 
+      WHERE id = ? AND file_data IS NOT NULL
+    `, [id]);
+
+    if (rows.length === 0) {
+      return res.status(404).json({ error: 'File not found' });
+    }
+
+    const item = rows[0];
+    const fileName = item.file_name || `${item.title}.file`;
+    const mimeType = item.mime_type || 'application/octet-stream';
+
+    // Set appropriate headers for file download
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.setHeader('Content-Length', item.file_data.length);
+
+    // Send the file data
+    res.send(item.file_data);
+  } catch (error) {
+    console.error('Error downloading file:', error);
+    res.status(500).json({ error: 'Failed to download file' });
+  }
+});
+
+// GET /api/content/categories - Get categories
+app.get('/api/content/categories', async (req, res) => {
+  try {
+    const [rows] = await db.execute('SELECT * FROM content_categories ORDER BY name');
+    res.json({ success: true, data: rows });
+  } catch (error) {
+    console.error('Error fetching categories:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch categories' });
+  }
+});
+
+// POST /api/content/categories - Create category
+app.post('/api/content/categories', async (req, res) => {
+  try {
+    const { name, description } = req.body;
+    const categoryId = `cat${Date.now()}`;
+
+    await db.execute(
+      'INSERT INTO content_categories (id, name, description) VALUES (?, ?, ?)',
+      [categoryId, name, description || null]
+    );
+
+    const [rows] = await db.execute('SELECT * FROM content_categories WHERE id = ?', [categoryId]);
+    res.status(201).json({ success: true, data: rows[0] });
+  } catch (error) {
+    console.error('Error creating category:', error);
+    res.status(500).json({ success: false, error: 'Failed to create category' });
+  }
+});
+
+// PUT /api/content/categories/:id - Update category
+app.put('/api/content/categories/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, description } = req.body;
+
+    await db.execute(
+      'UPDATE content_categories SET name = ?, description = ?, updated_at = NOW() WHERE id = ?',
+      [name, description || null, id]
+    );
+
+    const [rows] = await db.execute('SELECT * FROM content_categories WHERE id = ?', [id]);
+    if (rows.length === 0) {
+      return res.status(404).json({ success: false, error: 'Category not found' });
+    }
+
+    res.json({ success: true, data: rows[0] });
+  } catch (error) {
+    console.error('Error updating category:', error);
+    res.status(500).json({ success: false, error: 'Failed to update category' });
+  }
+});
+
+// DELETE /api/content/categories/:id - Delete category
+app.delete('/api/content/categories/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    // Check if category is in use
+    const [usageCheck] = await db.execute('SELECT COUNT(*) as count FROM content_items WHERE category_id = ?', [id]);
+    if (usageCheck[0].count > 0) {
+      return res.status(400).json({ success: false, error: 'Cannot delete category that is assigned to content' });
+    }
+
+    await db.execute('DELETE FROM content_categories WHERE id = ?', [id]);
+    res.json({ success: true, message: 'Category deleted successfully' });
+  } catch (error) {
+    console.error('Error deleting category:', error);
+    res.status(500).json({ success: false, error: 'Failed to delete category' });
+  }
+});
+
+// GET /api/content/stats - Get content statistics
+app.get('/api/content/stats', authenticateToken, async (req, res) => {
+  try {
+    const { user_level = 10 } = req.query;
+    const userId = req.user.userId;
+
+
+    // Get user's zone IDs
+    const userZones = await executeQuery(`
+      SELECT zone_id FROM user_zones WHERE user_id = ?
+    `, [userId]);
+    const zoneIds = userZones.map(uz => uz.zone_id);
+
+    // Build query with zone filtering using content_zones table
+    let query = `
+      SELECT DISTINCT c.type, c.category_id, c.featured, cc.name as category_name
+      FROM content_items c
+      LEFT JOIN content_categories cc ON c.category_id = cc.id
+      LEFT JOIN content_zones cz ON c.id = cz.content_id
+      WHERE c.status = 'published' AND c.required_level <= ? AND (c.blacklisted = FALSE OR c.blacklisted IS NULL)
+    `;
+    const params = [parseInt(user_level)];
+
+    // Add zone filtering using content_zones table
+    if (zoneIds.length > 0) {
+      query += ` AND (NOT EXISTS (SELECT 1 FROM content_zones WHERE content_id = c.id) OR 
+                     EXISTS (SELECT 1 FROM content_zones WHERE content_id = c.id AND zone_id IN (${zoneIds.map(() => '?').join(',')})))`;
+      params.push(...zoneIds);
+    } else {
+      query += ` AND NOT EXISTS (SELECT 1 FROM content_zones WHERE content_id = c.id)`;
+    }
+
+    const rows = await executeQuery(query, params);
+
+    const content = rows || [];
+
+    const stats = {
+      total: content.length,
+      accessible: content.length,
+      featured: content.filter((c) => c.featured).length,
+      by_type: {},
+      by_category: {}
+    };
+
+    // Count by type
+    content.forEach((item) => {
+      const typeName = item.type || 'Unknown';
+      stats.by_type[typeName] = (stats.by_type[typeName] || 0) + 1;
+    });
+
+    // Count by category
+    content.forEach((item) => {
+      if (item.category_id) {
+        const categoryName = item.category_name || 'Unknown';
+        stats.by_category[categoryName] = (stats.by_category[categoryName] || 0) + 1;
+      }
+    });
+
+    res.json(stats);
+  } catch (error) {
+    console.error('Error fetching content stats:', error);
+    res.status(500).json({ error: 'Failed to fetch content statistics' });
+  }
+});
+
+// Zone management endpoints
+app.get('/api/zones', authenticateToken, async (req, res) => {
+  try {
+    const zones = await executeQuery('SELECT * FROM zones ORDER BY name');
+    res.json({ success: true, data: zones });
+  } catch (error) {
+    console.error('Get zones error:', error);
+    res.status(500).json({ error: 'Failed to get zones' });
+  }
+});
+
+app.post('/api/zones', authenticateToken, async (req, res) => {
+  try {
+    const { name, description } = req.body;
+    const zoneId = `zone${Date.now()}`;
+
+    await executeQuery(
+      'INSERT INTO zones (id, name, description) VALUES (?, ?, ?)',
+      [zoneId, name, description || null]
+    );
+
+    const zone = await executeQuerySingle('SELECT * FROM zones WHERE id = ?', [zoneId]);
+    res.json({ success: true, data: zone });
+  } catch (error) {
+    console.error('Create zone error:', error);
+    res.status(500).json({ error: 'Failed to create zone' });
+  }
+});
+
+app.put('/api/zones/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, description } = req.body;
+
+    await executeQuery(
+      'UPDATE zones SET name = ?, description = ?, updated_at = NOW() WHERE id = ?',
+      [name, description || null, id]
+    );
+
+    const zone = await executeQuerySingle('SELECT * FROM zones WHERE id = ?', [id]);
+    if (!zone) {
+      return res.status(404).json({ error: 'Zone not found' });
+    }
+
+    res.json({ success: true, data: zone });
+  } catch (error) {
+    console.error('Update zone error:', error);
+    res.status(500).json({ error: 'Failed to update zone' });
+  }
+});
+
+app.delete('/api/zones/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    // Check if zone has assigned users
+    const userCount = await executeQuerySingle('SELECT COUNT(*) as count FROM user_zones WHERE zone_id = ?', [id]);
+    if (userCount && userCount.count > 0) {
+      return res.status(400).json({ error: 'Cannot delete zone that has assigned users' });
+    }
+
+    // Check if zone has content
+    const contentCount = await executeQuerySingle('SELECT COUNT(*) as count FROM content_items WHERE zone_id = ?', [id]);
+    if (contentCount && contentCount.count > 0) {
+      return res.status(400).json({ error: 'Cannot delete zone that has content assigned' });
+    }
+
+    await executeQuery('DELETE FROM zones WHERE id = ?', [id]);
+    res.json({ success: true, message: 'Zone deleted successfully' });
+  } catch (error) {
+    console.error('Delete zone error:', error);
+    res.status(500).json({ error: 'Failed to delete zone' });
+  }
+});
+
+// User-Zone assignment endpoints
+app.get('/api/users/:userId/zones', authenticateToken, async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const userZones = await executeQuery(`
+      SELECT uz.*, z.name, z.description
+      FROM user_zones uz
+      JOIN zones z ON uz.zone_id = z.id
+      WHERE uz.user_id = ?
+      ORDER BY z.name
+    `, [userId]);
+
+    res.json({ success: true, data: userZones });
+  } catch (error) {
+    console.error('Get user zones error:', error);
+    res.status(500).json({ error: 'Failed to get user zones' });
+  }
+});
+
+// Removed old single zone assignment endpoint - using new bulk assignment endpoint instead
+
+app.delete('/api/users/:userId/zones/:zoneId', authenticateToken, async (req, res) => {
+  try {
+    const { userId, zoneId } = req.params;
+
+    await executeQuery(
+      'DELETE FROM user_zones WHERE user_id = ? AND zone_id = ?',
+      [userId, zoneId]
+    );
+
+    res.json({ success: true, message: 'User removed from zone successfully' });
+  } catch (error) {
+    console.error('Remove user from zone error:', error);
+    res.status(500).json({ error: 'Failed to remove user from zone' });
+  }
+});
+
+app.put('/api/users/:userId/zones', authenticateToken, async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const { zone_ids } = req.body;
+
+    // Remove existing assignments
+    await executeQuery('DELETE FROM user_zones WHERE user_id = ?', [userId]);
+
+    // Add new assignments
+    if (zone_ids && Array.isArray(zone_ids) && zone_ids.length > 0) {
+      const values = zone_ids.map(zoneId => `(UUID(), '${userId}', '${zoneId}')`).join(', ');
+      await executeQuery(`INSERT INTO user_zones (id, user_id, zone_id) VALUES ${values}`);
+    }
+
+    res.json({ success: true, message: 'User zones updated successfully' });
+  } catch (error) {
+    console.error('Update user zones error:', error);
+    res.status(500).json({ error: 'Failed to update user zones' });
+  }
+});
+
+// Activity endpoints
+app.get('/api/activities', authenticateToken, async (req, res) => {
+  try {
+    const userId = req.user?.id || req.user?.userId;
+    const { status, category, date_from, date_to } = req.query;
+
+    if (!userId) {
+      return res.status(401).json({ error: 'User not authenticated' });
+    }
+
+
+    // Get current user's level and zones
+    const currentUser = await executeQuerySingle(`
+      SELECT up.*, rl.level_number
+      FROM user_profiles up
+      LEFT JOIN user_roles ur ON up.id COLLATE utf8mb4_unicode_ci = ur.user_id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN roles r ON ur.role_id COLLATE utf8mb4_unicode_ci = r.id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN role_levels rl ON r.level_id COLLATE utf8mb4_unicode_ci = rl.id COLLATE utf8mb4_unicode_ci
+      WHERE up.id COLLATE utf8mb4_unicode_ci = ?
+      ORDER BY rl.level_number DESC
+      LIMIT 1
+    `, [userId]);
+
+    if (!currentUser) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    const userLevel = currentUser.level_number || 1;
+
+    // Get user's zone IDs
+    const userZones = await executeQuery(`
+      SELECT zone_id FROM user_zones WHERE user_id COLLATE utf8mb4_unicode_ci = ?
+    `, [userId]);
+    const zoneIds = userZones.map(uz => uz.zone_id);
+
+    // Build query with level and zone filtering
+    // Using COLLATE to fix collation mismatch issues
+    // Using MAX() for non-aggregated columns to satisfy ONLY_FULL_GROUP_BY
+    let query = `
+      SELECT a.*, 
+             MAX(u.full_name) as user_name, 
+             MAX(u.email) as user_email,
+             MAX(approver.full_name) as approved_by_name,
+             MAX(creator_role.name) as creator_role_name,
+             MAX(creator_level.level_number) as creator_level,
+             GROUP_CONCAT(DISTINCT z.id) as zone_ids,
+             GROUP_CONCAT(DISTINCT z.name) as zone_names
+      FROM activity_logs a
+      LEFT JOIN user_profiles u ON a.user_id COLLATE utf8mb4_unicode_ci = u.id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN user_profiles approver ON a.approved_by COLLATE utf8mb4_unicode_ci = approver.id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN user_roles ur ON u.id COLLATE utf8mb4_unicode_ci = ur.user_id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN roles creator_role ON ur.role_id COLLATE utf8mb4_unicode_ci = creator_role.id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN role_levels creator_level ON creator_role.level_id COLLATE utf8mb4_unicode_ci = creator_level.id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN activity_zones az ON a.id COLLATE utf8mb4_unicode_ci = az.activity_id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN zones z ON az.zone_id COLLATE utf8mb4_unicode_ci = z.id COLLATE utf8mb4_unicode_ci
+      WHERE 1=1
+    `;
+    const params = [];
+
+    // CRITICAL: Level-based visibility
+    // Users can see:
+    // 1. Their own activities (always)
+    // 2. Activities from users with SAME or LOWER level in their zones
+    query += ` AND (
+      a.user_id COLLATE utf8mb4_unicode_ci = ? 
+      OR (
+        creator_level.level_number <= ?
+      )
+    )`;
+    params.push(userId, userLevel);
+
+    // Zone filtering - user must have access to the activity's zones
+    if (zoneIds.length > 0) {
+      query += ` AND (
+        NOT EXISTS (SELECT 1 FROM activity_zones WHERE activity_id COLLATE utf8mb4_unicode_ci = a.id COLLATE utf8mb4_unicode_ci) 
+        OR EXISTS (
+          SELECT 1 FROM activity_zones 
+          WHERE activity_id COLLATE utf8mb4_unicode_ci = a.id COLLATE utf8mb4_unicode_ci 
+          AND zone_id COLLATE utf8mb4_unicode_ci IN (${zoneIds.map(() => '?').join(',')})
+        )
+        OR a.user_id COLLATE utf8mb4_unicode_ci = ?
+      )`;
+      params.push(...zoneIds, userId);
+    } else {
+      // If user has no zones, only show their own activities or activities with no zone assignments
+      query += ` AND (
+        NOT EXISTS (SELECT 1 FROM activity_zones WHERE activity_id COLLATE utf8mb4_unicode_ci = a.id COLLATE utf8mb4_unicode_ci)
+        OR a.user_id COLLATE utf8mb4_unicode_ci = ?
+      )`;
+      params.push(userId);
+    }
+
+    // Add status filtering
+    if (status) {
+      query += ` AND a.status = ?`;
+      params.push(status);
+    }
+
+    // Add category filtering
+    if (category) {
+      query += ` AND a.category = ?`;
+      params.push(category);
+    }
+
+    // Add date filtering
+    if (date_from) {
+      query += ` AND a.created_at >= ?`;
+      params.push(date_from);
+    }
+
+    if (date_to) {
+      query += ` AND a.created_at <= ?`;
+      params.push(date_to + ' 23:59:59');
+    }
+
+    query += ` GROUP BY a.id ORDER BY a.created_at DESC LIMIT 100`;
+
+    const activities = await executeQuery(query, params);
+
+    // Transform the data
+    const transformedActivities = activities.map(activity => {
+      // Parse zone data
+      let zones = [];
+      if (activity.zone_ids && activity.zone_names) {
+        const zoneIdArray = activity.zone_ids.split(',');
+        const zoneNameArray = activity.zone_names.split(',');
+        
+        zones = zoneIdArray.map((id, index) => ({
+          id: id,
+          name: zoneNameArray[index] || ''
+        }));
+      }
+
+      // Parse escalation history if it exists
+      let escalation_history = [];
+      if (activity.escalation_history) {
+        try {
+          escalation_history = typeof activity.escalation_history === 'string' 
+            ? JSON.parse(activity.escalation_history)
+            : activity.escalation_history;
+          if (!Array.isArray(escalation_history)) {
+            escalation_history = [];
+          }
+        } catch (e) {
+          console.error('Error parsing escalation history for activity:', activity.id, e);
+          escalation_history = [];
+        }
+      }
+
+      return {
+        ...activity,
+        zones: zones,
+        creator_level: activity.creator_level || 1,
+        current_approver_id: activity.current_approver_id || null,
+        approval_level: activity.approval_level || null,
+        escalation_history: escalation_history,
+        can_approve: userLevel > (activity.creator_level || 1), // Higher level can approve
+        can_edit: userLevel > (activity.creator_level || 1) || activity.user_id === userId,
+        can_reject: userLevel > (activity.creator_level || 1)
+      };
+    });
+
+    res.json({ success: true, data: transformedActivities });
+  } catch (error) {
+    console.error('Get activities error:', error);
+    console.error('Error stack:', error.stack);
+    res.status(500).json({ error: 'Failed to get activities' });
+  }
+});
+
+// Create activity endpoint
+app.post('/api/activities', authenticateToken, async (req, res) => {
+  try {
+    const { 
+      category, 
+      sub_task, 
+      title, 
+      description, 
+      notes, 
+      requires_approval,
+      zone_id,
+      zone_ids 
+    } = req.body;
+    
+    // Get userId - handle both req.user.id and req.user.userId
+    const userId = req.user?.id || req.user?.userId;
+    
+    if (!userId) {
+      console.error('User ID not found in request. req.user:', req.user);
+      return res.status(401).json({ 
+        success: false,
+        error: 'User not authenticated properly' 
+      });
+    }
+    const activityId = `activity_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    
+    // Determine initial status based on approval requirement
+    // Schema only allows: draft, pending, approved, rejected
+    const status = requires_approval ? 'pending' : 'approved';
+    
+    // Prepare parameters for database insert (no zone_id in activity_logs table)
+    const params = [
+      activityId, 
+      userId, 
+      category,
+      sub_task,
+      title,
+      description || null,
+      notes || null,
+      status
+    ];
+    
+    // Check for undefined values
+    if (params.some(p => p === undefined)) {
+      throw new Error('Parameters contain undefined values: ' + JSON.stringify(params));
+    }
+    
+    await executeInsert(`
+      INSERT INTO activity_logs (
+        id, user_id, category, sub_task, title, description, notes, status, submitted_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW(), NOW())
+    `, params);
+    
+    // Handle multiple zones if provided and table exists
+    if (zone_ids && zone_ids.length > 0) {
+      try {
+        for (const zoneId of zone_ids) {
+          await executeInsert(`
+            INSERT INTO activity_zones (activity_id, zone_id, created_at)
+            VALUES (?, ?, NOW())
+            ON DUPLICATE KEY UPDATE created_at = created_at
+          `, [activityId, zoneId]);
+        }
+      } catch (zoneError) {
+        console.warn('Zone table not available:', zoneError.message);
+        // Continue without zones
+      }
+    }
+    
+    res.json({ 
+      success: true, 
+      data: { 
+        id: activityId,
+        status,
+        requires_approval,
+        message: requires_approval 
+          ? 'Activity created and submitted for approval' 
+          : 'Activity created successfully'
+      }
+    });
+    
+  } catch (error) {
+    console.error('Create activity error:', error);
+    res.status(500).json({ 
+      success: false,
+      error: 'Failed to create activity',
+      details: error.message 
+    });
+  }
+});
+
+// Approve activity endpoint
+app.post('/api/activities/:activityId/approve', authenticateToken, async (req, res) => {
+  try {
+    const { activityId } = req.params;
+    const { comment } = req.body;
+    const approverId = req.user?.id || req.user?.userId;
+
+    if (!approverId) {
+      return res.status(401).json({ error: 'User not authenticated' });
+    }
+
+    // Get activity and creator details
+    const activity = await executeQuerySingle(`
+      SELECT a.*, 
+             creator_level.level_number as creator_level
+      FROM activity_logs a
+      LEFT JOIN user_profiles u ON a.user_id COLLATE utf8mb4_unicode_ci = u.id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN user_roles ur ON u.id COLLATE utf8mb4_unicode_ci = ur.user_id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN roles r ON ur.role_id COLLATE utf8mb4_unicode_ci = r.id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN role_levels creator_level ON r.level_id COLLATE utf8mb4_unicode_ci = creator_level.id COLLATE utf8mb4_unicode_ci
+      WHERE a.id COLLATE utf8mb4_unicode_ci = ?
+    `, [activityId]);
+
+    if (!activity) {
+      return res.status(404).json({ error: 'Activity not found' });
+    }
+
+    // Reject approving activities that are not pending
+    if (activity.status !== 'pending') {
+      return res.status(400).json({ 
+        error: 'Only pending activities can be approved' 
+      });
+    }
+
+    // Get approver level
+    const approver = await executeQuerySingle(`
+      SELECT rl.level_number
+      FROM user_profiles up
+      LEFT JOIN user_roles ur ON up.id COLLATE utf8mb4_unicode_ci = ur.user_id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN roles r ON ur.role_id COLLATE utf8mb4_unicode_ci = r.id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN role_levels rl ON r.level_id COLLATE utf8mb4_unicode_ci = rl.id COLLATE utf8mb4_unicode_ci
+      WHERE up.id COLLATE utf8mb4_unicode_ci = ?
+      ORDER BY rl.level_number DESC
+      LIMIT 1
+    `, [approverId]);
+
+    const approverLevel = approver?.level_number || 1;
+    const creatorLevel = activity.creator_level || 1;
+
+    // Check if approver has higher level than creator
+    if (approverLevel <= creatorLevel) {
+      return res.status(403).json({ 
+        error: 'Insufficient permissions. Only higher-level users can approve this activity.' 
+      });
+    }
+
+    // Update activity status
+    await executeUpdate(`
+      UPDATE activity_logs 
+      SET status = 'approved', 
+          approved_by = ?, 
+          approved_at = NOW(),
+          updated_at = NOW()
+      WHERE id = ?
+    `, [approverId, activityId]);
+
+    // Add comment if provided
+    if (comment) {
+      const commentId = `comment_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+      await executeInsert(`
+        INSERT INTO activity_comments (id, activity_id, user_id, comment, is_internal, created_at)
+        VALUES (?, ?, ?, ?, 0, NOW())
+      `, [commentId, activityId, approverId, comment]);
+    }
+
+    // Create timeline event
+    try {
+      const eventId = `event_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+      await executeInsert(`
+        INSERT INTO activity_timeline_events (id, activity_id, event_type, description, created_by, created_at)
+        VALUES (?, ?, 'approved', ?, ?, NOW())
+      `, [eventId, activityId, comment || 'Activity approved', approverId]);
+    } catch (timelineError) {
+      console.warn('Failed to create timeline event:', timelineError.message);
+    }
+
+    res.json({ 
+      success: true, 
+      message: 'Activity approved successfully' 
+    });
+
+  } catch (error) {
+    console.error('Approve activity error:', error);
+    res.status(500).json({ error: 'Failed to approve activity' });
+  }
+});
+
+// Reject activity endpoint
+app.post('/api/activities/:activityId/reject', authenticateToken, async (req, res) => {
+  try {
+    const { activityId } = req.params;
+    const { reason, comment } = req.body;
+    const rejecterId = req.user?.id || req.user?.userId;
+
+    if (!rejecterId) {
+      return res.status(401).json({ error: 'User not authenticated' });
+    }
+
+    if (!reason) {
+      return res.status(400).json({ error: 'Rejection reason is required' });
+    }
+
+    // Get activity and creator details
+    const activity = await executeQuerySingle(`
+      SELECT a.*, 
+             creator_level.level_number as creator_level
+      FROM activity_logs a
+      LEFT JOIN user_profiles u ON a.user_id COLLATE utf8mb4_unicode_ci = u.id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN user_roles ur ON u.id COLLATE utf8mb4_unicode_ci = ur.user_id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN roles r ON ur.role_id COLLATE utf8mb4_unicode_ci = r.id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN role_levels creator_level ON r.level_id COLLATE utf8mb4_unicode_ci = creator_level.id COLLATE utf8mb4_unicode_ci
+      WHERE a.id COLLATE utf8mb4_unicode_ci = ?
+    `, [activityId]);
+
+    if (!activity) {
+      return res.status(404).json({ error: 'Activity not found' });
+    }
+
+    // Get rejecter level
+    const rejecter = await executeQuerySingle(`
+      SELECT rl.level_number
+      FROM user_profiles up
+      LEFT JOIN user_roles ur ON up.id COLLATE utf8mb4_unicode_ci = ur.user_id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN roles r ON ur.role_id COLLATE utf8mb4_unicode_ci = r.id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN role_levels rl ON r.level_id COLLATE utf8mb4_unicode_ci = rl.id COLLATE utf8mb4_unicode_ci
+      WHERE up.id COLLATE utf8mb4_unicode_ci = ?
+      ORDER BY rl.level_number DESC
+      LIMIT 1
+    `, [rejecterId]);
+
+    const rejecterLevel = rejecter?.level_number || 1;
+    const creatorLevel = activity.creator_level || 1;
+
+    // Check if rejecter has higher level than creator
+    if (rejecterLevel <= creatorLevel) {
+      return res.status(403).json({ 
+        error: 'Insufficient permissions. Only higher-level users can reject this activity.' 
+      });
+    }
+
+    // Update activity status
+    await executeUpdate(`
+      UPDATE activity_logs 
+      SET status = 'rejected', 
+          approved_by = ?,
+          rejected_at = NOW(),
+          rejection_reason = ?,
+          updated_at = NOW()
+      WHERE id = ?
+    `, [rejecterId, reason, activityId]);
+
+    // Add comment if provided
+    if (comment) {
+      const commentId = `comment_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+      await executeInsert(`
+        INSERT INTO activity_comments (id, activity_id, user_id, comment, is_internal, created_at)
+        VALUES (?, ?, ?, ?, 0, NOW())
+      `, [commentId, activityId, rejecterId, comment]);
+    }
+
+    // Create timeline event
+    try {
+      const eventId = `event_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+      await executeInsert(`
+        INSERT INTO activity_timeline_events (id, activity_id, event_type, description, created_by, created_at)
+        VALUES (?, ?, 'rejected', ?, ?, NOW())
+      `, [eventId, activityId, reason, rejecterId]);
+    } catch (timelineError) {
+      console.warn('Failed to create timeline event:', timelineError.message);
+    }
+
+    res.json({ 
+      success: true, 
+      message: 'Activity rejected successfully' 
+    });
+
+  } catch (error) {
+    console.error('Reject activity error:', error);
+    res.status(500).json({ error: 'Failed to reject activity' });
+  }
+});
+
+// Escalate activity endpoint
+app.post('/api/activities/:activityId/escalate', authenticateToken, async (req, res) => {
+  try {
+    const { activityId } = req.params;
+    const { escalate_to_id, comment } = req.body;
+    const escalatorId = req.user?.id || req.user?.userId;
+
+    if (!escalatorId) {
+      return res.status(401).json({ error: 'User not authenticated' });
+    }
+
+    if (!escalate_to_id) {
+      return res.status(400).json({ error: 'Escalate to user ID is required' });
+    }
+
+    // Get activity and creator details
+    const activity = await executeQuerySingle(`
+      SELECT a.*, 
+             creator_level.level_number as creator_level
+      FROM activity_logs a
+      LEFT JOIN user_profiles u ON a.user_id COLLATE utf8mb4_unicode_ci = u.id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN user_roles ur ON u.id COLLATE utf8mb4_unicode_ci = ur.user_id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN roles r ON ur.role_id COLLATE utf8mb4_unicode_ci = r.id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN role_levels creator_level ON r.level_id COLLATE utf8mb4_unicode_ci = creator_level.id COLLATE utf8mb4_unicode_ci
+      WHERE a.id COLLATE utf8mb4_unicode_ci = ?
+    `, [activityId]);
+
+    if (!activity) {
+      return res.status(404).json({ error: 'Activity not found' });
+    }
+
+    // Get escalator level and details
+    const escalator = await executeQuerySingle(`
+      SELECT rl.level_number, up.full_name
+      FROM user_profiles up
+      LEFT JOIN user_roles ur ON up.id COLLATE utf8mb4_unicode_ci = ur.user_id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN roles r ON ur.role_id COLLATE utf8mb4_unicode_ci = r.id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN role_levels rl ON r.level_id COLLATE utf8mb4_unicode_ci = rl.id COLLATE utf8mb4_unicode_ci
+      WHERE up.id COLLATE utf8mb4_unicode_ci = ?
+      ORDER BY rl.level_number DESC
+      LIMIT 1
+    `, [escalatorId]);
+
+    const escalatorLevel = escalator?.level_number || 1;
+    const creatorLevel = activity.creator_level || 1;
+
+    // Check if escalator has same or higher level than creator (different from approve/reject)
+    if (escalatorLevel < creatorLevel) {
+      return res.status(403).json({ 
+        error: 'Insufficient permissions. You cannot escalate activities from higher-level users.' 
+      });
+    }
+
+    // Get target approver level to ensure escalation goes up
+    const targetApprover = await executeQuerySingle(`
+      SELECT rl.level_number, up.full_name
+      FROM user_profiles up
+      LEFT JOIN user_roles ur ON up.id COLLATE utf8mb4_unicode_ci = ur.user_id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN roles r ON ur.role_id COLLATE utf8mb4_unicode_ci = r.id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN role_levels rl ON r.level_id COLLATE utf8mb4_unicode_ci = rl.id COLLATE utf8mb4_unicode_ci
+      WHERE up.id COLLATE utf8mb4_unicode_ci = ?
+      ORDER BY rl.level_number DESC
+      LIMIT 1
+    `, [escalate_to_id]);
+
+    if (!targetApprover) {
+      return res.status(404).json({ error: 'Target approver not found' });
+    }
+
+    // Get current escalation history
+    const currentActivity = await executeQuerySingle(`
+      SELECT escalation_history FROM activity_logs WHERE id = ?
+    `, [activityId]);
+
+    // Parse existing escalation history or create new array
+    let escalationHistory = [];
+    if (currentActivity?.escalation_history) {
+      try {
+        escalationHistory = typeof currentActivity.escalation_history === 'string' 
+          ? JSON.parse(currentActivity.escalation_history) 
+          : currentActivity.escalation_history;
+        if (!Array.isArray(escalationHistory)) {
+          escalationHistory = [];
+        }
+      } catch (e) {
+        console.error('Error parsing escalation history:', e);
+        escalationHistory = [];
+      }
+    }
+
+    // Create new escalation entry
+    const timestamp = new Date().toISOString();
+    const escalationEntry = {
+      id: `escalation_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
+      escalated_by_id: escalatorId,
+      escalated_by_name: escalator?.full_name || 'Unknown',
+      escalated_by_level: escalatorLevel,
+      escalated_to_id: escalate_to_id,
+      escalated_to_name: targetApprover.full_name,
+      escalated_to_level: targetApprover.level_number,
+      comment: comment || '',
+      timestamp: timestamp
+    };
+
+    // Add new entry to history
+    escalationHistory.push(escalationEntry);
+
+    // Update activity - change current approver, update escalation history, keep status as pending
+    await executeUpdate(`
+      UPDATE activity_logs 
+      SET status = 'pending', 
+          current_approver_id = ?,
+          approval_level = ?,
+          escalation_history = ?,
+          updated_at = NOW()
+      WHERE id = ?
+    `, [escalate_to_id, targetApprover.level_number, JSON.stringify(escalationHistory), activityId]);
+
+    // Verify the update was successful
+    const verifyUpdate = await executeQuerySingle(`
+      SELECT current_approver_id, approval_level, escalation_history 
+      FROM activity_logs 
+      WHERE id = ?
+    `, [activityId]);
+    
+    let historyLength = 0;
+    if (verifyUpdate?.escalation_history) {
+      try {
+        const history = typeof verifyUpdate.escalation_history === 'string' 
+          ? JSON.parse(verifyUpdate.escalation_history)
+          : verifyUpdate.escalation_history;
+        historyLength = Array.isArray(history) ? history.length : 0;
+      } catch (e) {
+        console.error('Error parsing verification data:', e);
+      }
+    }
+    
+    // Add internal comment to track escalation history
+    const escalationCommentId = `comment_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    const escalationNote = `[ESCALATION] Activity escalated by ${escalator?.full_name} (Level ${escalatorLevel}) to ${targetApprover.full_name} (Level ${targetApprover.level_number})${comment ? ': ' + comment : ''}`;
+    
+    await executeInsert(`
+      INSERT INTO activity_comments (id, activity_id, user_id, comment, is_internal, created_at)
+      VALUES (?, ?, ?, ?, 1, NOW())
+    `, [escalationCommentId, activityId, escalatorId, escalationNote]);
+
+    // Add user's comment if provided
+    if (comment) {
+      const userCommentId = `comment_${Date.now() + 1}_${Math.random().toString(36).substr(2, 9)}`;
+      await executeInsert(`
+        INSERT INTO activity_comments (id, activity_id, user_id, comment, is_internal, created_at)
+        VALUES (?, ?, ?, ?, 0, NOW())
+      `, [userCommentId, activityId, escalatorId, comment]);
+    }
+
+    // Create timeline event
+    try {
+      const eventId = `event_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+      const description = `Activity escalated to ${targetApprover.full_name || 'upper level'}`;
+      await executeInsert(`
+        INSERT INTO activity_timeline_events (id, activity_id, event_type, description, created_by, created_at)
+        VALUES (?, ?, 'escalated', ?, ?, NOW())
+      `, [eventId, activityId, description, escalatorId]);
+    } catch (timelineError) {
+      console.warn('Failed to create timeline event:', timelineError.message);
+    }
+
+    res.json({ 
+      success: true, 
+      message: 'Activity escalated successfully',
+      escalated_to: targetApprover.full_name 
+    });
+
+  } catch (error) {
+    console.error('Escalate activity error:', error);
+    res.status(500).json({ error: 'Failed to escalate activity' });
+  }
+});
+
+// Update activity endpoint (for higher-level users to edit)
+app.put('/api/activities/:activityId', authenticateToken, async (req, res) => {
+  try {
+    const { activityId } = req.params;
+    const { title, description, notes, category, sub_task } = req.body;
+    const editorId = req.user?.id || req.user?.userId;
+
+    if (!editorId) {
+      return res.status(401).json({ error: 'User not authenticated' });
+    }
+
+    // Get activity and creator details
+    const activity = await executeQuerySingle(`
+      SELECT a.*, 
+             creator_level.level_number as creator_level
+      FROM activity_logs a
+      LEFT JOIN user_profiles u ON a.user_id COLLATE utf8mb4_unicode_ci = u.id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN user_roles ur ON u.id COLLATE utf8mb4_unicode_ci = ur.user_id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN roles r ON ur.role_id COLLATE utf8mb4_unicode_ci = r.id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN role_levels creator_level ON r.level_id COLLATE utf8mb4_unicode_ci = creator_level.id COLLATE utf8mb4_unicode_ci
+      WHERE a.id COLLATE utf8mb4_unicode_ci = ?
+    `, [activityId]);
+
+    if (!activity) {
+      return res.status(404).json({ error: 'Activity not found' });
+    }
+
+    // Get editor level
+    const editor = await executeQuerySingle(`
+      SELECT rl.level_number
+      FROM user_profiles up
+      LEFT JOIN user_roles ur ON up.id COLLATE utf8mb4_unicode_ci = ur.user_id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN roles r ON ur.role_id COLLATE utf8mb4_unicode_ci = r.id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN role_levels rl ON r.level_id COLLATE utf8mb4_unicode_ci = rl.id COLLATE utf8mb4_unicode_ci
+      WHERE up.id COLLATE utf8mb4_unicode_ci = ?
+      ORDER BY rl.level_number DESC
+      LIMIT 1
+    `, [editorId]);
+
+    const editorLevel = editor?.level_number || 1;
+    const creatorLevel = activity.creator_level || 1;
+
+    // Check if editor has permission (creator or higher level)
+    // Use string comparison with COLLATE for consistency
+    const isCreator = editorId === activity.user_id;
+    if (!isCreator && editorLevel <= creatorLevel) {
+      return res.status(403).json({ 
+        error: 'Insufficient permissions. Only the creator or higher-level users can edit this activity.' 
+      });
+    }
+
+    // Build update query dynamically
+    const updateFields = [];
+    const params = [];
+
+    if (title !== undefined) {
+      updateFields.push('title = ?');
+      params.push(title);
+    }
+    if (description !== undefined) {
+      updateFields.push('description = ?');
+      params.push(description);
+    }
+    if (notes !== undefined) {
+      updateFields.push('notes = ?');
+      params.push(notes);
+    }
+    if (category !== undefined) {
+      updateFields.push('category = ?');
+      params.push(category);
+    }
+    if (sub_task !== undefined) {
+      updateFields.push('sub_task = ?');
+      params.push(sub_task);
+    }
+
+    if (updateFields.length === 0) {
+      return res.status(400).json({ error: 'No fields to update' });
+    }
+
+    updateFields.push('updated_at = NOW()');
+    params.push(activityId);
+
+    await executeUpdate(`
+      UPDATE activity_logs 
+      SET ${updateFields.join(', ')}
+      WHERE id = ?
+    `, params);
+
+    // Create timeline event
+    try {
+      const eventId = `event_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+      await executeInsert(`
+        INSERT INTO activity_timeline_events (id, activity_id, event_type, description, created_by, created_at)
+        VALUES (?, ?, 'updated', 'Activity updated', ?, NOW())
+      `, [eventId, activityId, editorId]);
+    } catch (timelineError) {
+      console.warn('Failed to create timeline event:', timelineError.message);
+    }
+
+    res.json({ 
+      success: true, 
+      message: 'Activity updated successfully' 
+    });
+
+  } catch (error) {
+    console.error('Update activity error:', error);
+    res.status(500).json({ error: 'Failed to update activity' });
+  }
+});
+
+// DELETE /api/activities/:activityId - Delete activity (only by creator)
+app.delete('/api/activities/:activityId', authenticateToken, async (req, res) => {
+  try {
+    const { activityId } = req.params;
+    const userId = req.user?.id || req.user?.userId;
+
+    if (!userId) {
+      return res.status(401).json({ error: 'User not authenticated' });
+    }
+
+    // Get activity to verify ownership
+    const activity = await executeQuerySingle(`
+      SELECT a.*, 
+             creator_level.level_number as creator_level
+      FROM activity_logs a
+      LEFT JOIN user_profiles u ON a.user_id COLLATE utf8mb4_unicode_ci = u.id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN user_roles ur ON u.id COLLATE utf8mb4_unicode_ci = ur.user_id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN roles r ON ur.role_id COLLATE utf8mb4_unicode_ci = r.id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN role_levels creator_level ON r.level_id COLLATE utf8mb4_unicode_ci = creator_level.id COLLATE utf8mb4_unicode_ci
+      WHERE a.id COLLATE utf8mb4_unicode_ci = ?
+    `, [activityId]);
+
+    if (!activity) {
+      return res.status(404).json({ error: 'Activity not found' });
+    }
+
+    // Check if user is the creator
+    const isCreator = userId === activity.user_id;
+    if (!isCreator) {
+      return res.status(403).json({ 
+        error: 'Insufficient permissions. Only the creator can delete this activity.' 
+      });
+    }
+
+    // Prevent deletion if activity is already approved (optional - can be removed if needed)
+    // Uncomment the following lines if you want to prevent deletion of approved activities
+    // if (activity.status === 'approved') {
+    //   return res.status(400).json({ 
+    //     error: 'Cannot delete an approved activity.' 
+    //   });
+    // }
+
+    // Delete related data first (cascade deletes)
+    // Delete timeline events
+    await executeUpdate(`DELETE FROM activity_timeline_events WHERE activity_id = ?`, [activityId]);
+    
+    // Delete comments
+    await executeUpdate(`DELETE FROM activity_comments WHERE activity_id = ?`, [activityId]);
+    
+    // Delete activity zones
+    await executeUpdate(`DELETE FROM activity_zones WHERE activity_id = ?`, [activityId]);
+    
+    // Delete the activity
+    await executeUpdate(`DELETE FROM activity_logs WHERE id = ?`, [activityId]);
+
+    res.json({ 
+      success: true, 
+      message: 'Activity deleted successfully' 
+    });
+
+  } catch (error) {
+    console.error('Delete activity error:', error);
+    res.status(500).json({ error: 'Failed to delete activity' });
+  }
+});
+
+// Get upper level users for escalation (level + zone based)
+app.get('/api/activities/upper-level-users', authenticateToken, async (req, res) => {
+  try {
+    const userId = req.user?.id || req.user?.userId;
+
+    if (!userId) {
+      return res.status(401).json({ error: 'User not authenticated' });
+    }
+
+    // Get current user's level
+    const currentUser = await executeQuerySingle(`
+      SELECT up.*, rl.level_number
+      FROM user_profiles up
+      LEFT JOIN user_roles ur ON up.id COLLATE utf8mb4_unicode_ci = ur.user_id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN roles r ON ur.role_id COLLATE utf8mb4_unicode_ci = r.id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN role_levels rl ON r.level_id COLLATE utf8mb4_unicode_ci = rl.id COLLATE utf8mb4_unicode_ci
+      WHERE up.id COLLATE utf8mb4_unicode_ci = ?
+      ORDER BY rl.level_number DESC
+      LIMIT 1
+    `, [userId]);
+
+    if (!currentUser) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    const userLevel = currentUser.level_number || 1;
+
+    // Get user's zone IDs
+    const userZones = await executeQuery(`
+      SELECT zone_id FROM user_zones WHERE user_id COLLATE utf8mb4_unicode_ci = ?
+    `, [userId]);
+    const zoneIds = userZones.map(uz => uz.zone_id);
+
+    // Get upper level users with overlapping zones
+    // Include users at same level or higher (not just strictly higher)
+    // This allows escalation to peers or to higher levels
+    let query = `
+      SELECT DISTINCT up.id, up.full_name, up.email,
+             MAX(rl.level_number) as level_number,
+             MAX(r.name) as role_name,
+             GROUP_CONCAT(DISTINCT z.id) as zone_ids,
+             GROUP_CONCAT(DISTINCT z.name) as zone_names
+      FROM user_profiles up
+      INNER JOIN user_roles ur ON up.id COLLATE utf8mb4_unicode_ci = ur.user_id COLLATE utf8mb4_unicode_ci
+      INNER JOIN roles r ON ur.role_id COLLATE utf8mb4_unicode_ci = r.id COLLATE utf8mb4_unicode_ci
+      INNER JOIN role_levels rl ON r.level_id COLLATE utf8mb4_unicode_ci = rl.id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN user_zones uz ON up.id COLLATE utf8mb4_unicode_ci = uz.user_id COLLATE utf8mb4_unicode_ci
+      LEFT JOIN zones z ON uz.zone_id COLLATE utf8mb4_unicode_ci = z.id COLLATE utf8mb4_unicode_ci
+      WHERE up.id COLLATE utf8mb4_unicode_ci != ?
+      AND rl.level_number >= ?
+    `;
+    const params = [userId, userLevel];
+
+    // Filter by zones if user has zones
+    // For very high-level users (100+), show all users regardless of zones
+    if (zoneIds.length > 0 && userLevel < 100) {
+      query += ` AND EXISTS (
+        SELECT 1 FROM user_zones uz2
+        WHERE uz2.user_id COLLATE utf8mb4_unicode_ci = up.id COLLATE utf8mb4_unicode_ci
+        AND uz2.zone_id COLLATE utf8mb4_unicode_ci IN (${zoneIds.map(() => '?').join(',')})
+      )`;
+      params.push(...zoneIds);
+    }
+
+    query += ` GROUP BY up.id ORDER BY level_number ASC, up.full_name ASC`;
+
+    let upperUsers = await executeQuery(query, params);
+
+    // If no same/higher level users found, get ALL other users (for fallback escalation)
+    if (upperUsers.length === 0) {
+      const fallbackQuery = `
+        SELECT DISTINCT up.id, up.full_name, up.email,
+               MAX(rl.level_number) as level_number,
+               MAX(r.name) as role_name,
+               GROUP_CONCAT(DISTINCT z.id) as zone_ids,
+               GROUP_CONCAT(DISTINCT z.name) as zone_names
+        FROM user_profiles up
+        INNER JOIN user_roles ur ON up.id COLLATE utf8mb4_unicode_ci = ur.user_id COLLATE utf8mb4_unicode_ci
+        INNER JOIN roles r ON ur.role_id COLLATE utf8mb4_unicode_ci = r.id COLLATE utf8mb4_unicode_ci
+        INNER JOIN role_levels rl ON r.level_id COLLATE utf8mb4_unicode_ci = rl.id COLLATE utf8mb4_unicode_ci
+        LEFT JOIN user_zones uz ON up.id COLLATE utf8mb4_unicode_ci = uz.user_id COLLATE utf8mb4_unicode_ci
+        LEFT JOIN zones z ON uz.zone_id COLLATE utf8mb4_unicode_ci = z.id COLLATE utf8mb4_unicode_ci
+        WHERE up.id COLLATE utf8mb4_unicode_ci != ?
+        GROUP BY up.id 
+        ORDER BY level_number DESC, up.full_name ASC
+      `;
+      upperUsers = await executeQuery(fallbackQuery, [userId]);
+    }
+
+    const formattedUsers = upperUsers.map(user => ({
+      id: user.id,
+      name: user.full_name,
+      email: user.email,
+      level: user.level_number,
+      role: user.role_name,
+      zones: user.zone_ids ? user.zone_ids.split(',').map((id, idx) => ({
+        id: id,
+        name: user.zone_names.split(',')[idx]
+      })) : []
+    }));
+
+    res.json({ success: true, data: formattedUsers });
+  } catch (error) {
+    console.error('Get upper level users error:', error);
+    res.status(500).json({ error: 'Failed to get upper level users' });
+  }
+});
+
+app.get('/api/users-with-zones', authenticateToken, async (req, res) => {
+  try {
+    const users = await executeQuery(`
+      SELECT
+        up.id,
+        up.email,
+        up.full_name,
+        GROUP_CONCAT(
+          JSON_OBJECT(
+            'id', z.id,
+            'name', z.name,
+            'description', z.description,
+            'created_at', z.created_at,
+            'updated_at', z.updated_at
+          )
+        ) as zones_json
+      FROM user_profiles up
+      LEFT JOIN user_zones uz ON up.id = uz.user_id
+      LEFT JOIN zones z ON uz.zone_id = z.id
+      GROUP BY up.id, up.email, up.full_name
+      ORDER BY up.full_name ASC, up.email ASC
+    `);
+
+    const usersWithZones = users.map(user => ({
+      id: user.id,
+      email: user.email,
+      full_name: user.full_name,
+      zones: user.zones_json ? JSON.parse(`[${user.zones_json}]`).filter(z => z.id !== null) : []
+    }));
+
+    res.json({ success: true, data: usersWithZones });
+  } catch (error) {
+    console.error('Get users with zones error:', error);
+    res.status(500).json({ error: 'Failed to get users with zones' });
+  }
+});
+
+// Fix endpoint for assigning multiple zones to user (support both POST and PUT)
+const assignUserZonesHandler = async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const { zoneIds } = req.body;
+
+    // Check permission
+    const hasPermission = await executeQuerySingle(`
+      SELECT COUNT(*) as count
+      FROM permissions p
+      JOIN role_permissions rp ON p.id = rp.permission_id
+      JOIN user_roles ur ON rp.role_id = ur.role_id
+      WHERE ur.user_id = ? AND p.name = 'zones.manage'
+    `, [req.user.userId]);
+
+    if (!hasPermission || hasPermission.count === 0) {
+      return res.status(403).json({ error: 'Insufficient permissions' });
+    }
+
+    // Remove existing assignments
+    await executeQuery('DELETE FROM user_zones WHERE user_id = ?', [userId]);
+
+    // Add new assignments
+    if (zoneIds && zoneIds.length > 0) {
+      for (const zoneId of zoneIds) {
+        const assignmentId = `uz${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+        await executeQuery(
+          'INSERT INTO user_zones (id, user_id, zone_id) VALUES (?, ?, ?)',
+          [assignmentId, userId, zoneId]
+        );
+      }
+    }
+
+    res.json({ success: true, message: 'User zones updated successfully' });
+  } catch (error) {
+    console.error('Assign user to zone error:', error);
+    res.status(500).json({ error: 'Failed to update user zones' });
+  }
+};
+
+app.post('/api/users/:userId/zones', authenticateToken, assignUserZonesHandler);
+app.put('/api/users/:userId/zones', authenticateToken, assignUserZonesHandler);
+
+// ==================== System Users API ====================
+
+// Get system users for escalation (managers and above)
+app.get('/api/users/system-users', authenticateToken, async (req, res) => {
+  try {
+    const users = await executeQuery(`
+      SELECT id, full_name, email, role, level
+      FROM user_profiles 
+      WHERE level <= 3 OR role IN ('BRANCH_MANAGER', 'ZONAL_MANAGER', 'SUPER_ADMIN')
+      ORDER BY level ASC, full_name ASC
+    `);
+    res.json({ success: true, users });
+  } catch (error) {
+    console.error('Error fetching system users:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch system users' });
+  }
+});
+
+// ==================== Activity Categories & Sub-Tasks API ====================
+
+// Get all activity categories
+app.get('/api/activity-categories', authenticateToken, async (req, res) => {
+  try {
+    const categories = await executeQuery(`
+      SELECT * FROM activity_categories ORDER BY name ASC
+    `);
+    res.json({ success: true, data: categories });
+  } catch (error) {
+    console.error('Get categories error:', error);
+    res.status(500).json({ error: 'Failed to fetch categories' });
+  }
+});
+
+// Create activity category
+app.post('/api/activity-categories', authenticateToken, async (req, res) => {
+  try {
+    const { name, description } = req.body;
+    const categoryId = `cat_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    
+    await executeInsert(`
+      INSERT INTO activity_categories (id, name, description, created_at, updated_at)
+      VALUES (?, ?, ?, NOW(), NOW())
+    `, [categoryId, name, description || null]);
+    
+    res.json({ success: true, data: { id: categoryId, name, description } });
+  } catch (error) {
+    console.error('Create category error:', error);
+    res.status(500).json({ error: 'Failed to create category' });
+  }
+});
+
+// Update activity category
+app.put('/api/activity-categories/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, description } = req.body;
+    
+    await executeUpdate(`
+      UPDATE activity_categories 
+      SET name = ?, description = ?, updated_at = NOW()
+      WHERE id = ?
+    `, [name, description || null, id]);
+    
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Update category error:', error);
+    res.status(500).json({ error: 'Failed to update category' });
+  }
+});
+
+// Delete activity category
+app.delete('/api/activity-categories/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    await executeUpdate(`DELETE FROM activity_categories WHERE id = ?`, [id]);
+    
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Delete category error:', error);
+    res.status(500).json({ error: 'Failed to delete category' });
+  }
+});
+
+// Get all activity sub-tasks
+app.get('/api/activity-subtasks', authenticateToken, async (req, res) => {
+  try {
+    const subTasks = await executeQuery(`
+      SELECT * FROM activity_subtasks ORDER BY category_id, name ASC
+    `);
+    res.json({ success: true, data: subTasks });
+  } catch (error) {
+    console.error('Get sub-tasks error:', error);
+    res.status(500).json({ error: 'Failed to fetch sub-tasks' });
+  }
+});
+
+// Get sub-tasks by category
+app.get('/api/activity-subtasks/category/:categoryId', authenticateToken, async (req, res) => {
+  try {
+    const { categoryId } = req.params;
+    const subTasks = await executeQuery(`
+      SELECT * FROM activity_subtasks WHERE category_id = ? ORDER BY name ASC
+    `, [categoryId]);
+    res.json({ success: true, data: subTasks });
+  } catch (error) {
+    console.error('Get sub-tasks by category error:', error);
+    res.status(500).json({ error: 'Failed to fetch sub-tasks' });
+  }
+});
+
+// Create activity sub-task
+app.post('/api/activity-subtasks', authenticateToken, async (req, res) => {
+  try {
+    const { category_id, name, description } = req.body;
+    const subTaskId = `st_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    
+    await executeInsert(`
+      INSERT INTO activity_subtasks (id, category_id, name, description, created_at, updated_at)
+      VALUES (?, ?, ?, ?, NOW(), NOW())
+    `, [subTaskId, category_id, name, description || null]);
+    
+    res.json({ success: true, data: { id: subTaskId, category_id, name, description } });
+  } catch (error) {
+    console.error('Create sub-task error:', error);
+    res.status(500).json({ error: 'Failed to create sub-task' });
+  }
+});
+
+// Update activity sub-task
+app.put('/api/activity-subtasks/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { category_id, name, description } = req.body;
+    
+    await executeUpdate(`
+      UPDATE activity_subtasks 
+      SET category_id = ?, name = ?, description = ?, updated_at = NOW()
+      WHERE id = ?
+    `, [category_id, name, description || null, id]);
+    
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Update sub-task error:', error);
+    res.status(500).json({ error: 'Failed to update sub-task' });
+  }
+});
+
+// Delete activity sub-task
+app.delete('/api/activity-subtasks/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    await executeUpdate(`DELETE FROM activity_subtasks WHERE id = ?`, [id]);
+    
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Delete sub-task error:', error);
+    res.status(500).json({ error: 'Failed to delete sub-task' });
+  }
+});
+
+// Simple test endpoint
+app.get('/api/test-content', async (req, res) => {
+  try {
+    res.json({ message: 'Test endpoint working', timestamp: new Date().toISOString() });
+  } catch (error) {
+    console.error('Test endpoint error:', error);
+    res.status(500).json({ error: 'Test endpoint failed' });
+  }
+});
+
+// Health check endpoint
+app.get('/api/health', async (req, res) => {
+  try {
+    if (db) {
+      await db.execute('SELECT 1');
+      res.json({
+        status: 'healthy',
+        database: 'connected',
+        timestamp: new Date().toISOString(),
+        environment: process.env.NODE_ENV || 'development',
+        port: PORT
+      });
+    } else {
+      res.status(503).json({
+        status: 'unhealthy',
+        database: 'not initialized',
+        timestamp: new Date().toISOString()
+      });
+    }
+  } catch (error) {
+    res.status(500).json({
+      status: 'unhealthy',
+      database: 'disconnected',
+      error: error.message,
+      timestamp: new Date().toISOString()
+    });
+  }
+});
+
+// Start server
+async function startServer() {
+  try {
+    await initDB();
+
+    const host = process.env.NODE_ENV === 'production' ? '0.0.0.0' : 'localhost';
+
+    app.listen(PORT, host, () => {
+      console.log(`🚀 Server running on port ${PORT}`);
+      console.log(`📊 API available at http://${host === '0.0.0.0' ? '*' : 'localhost'}:${PORT}/api`);
+      console.log(`💚 Health check at http://${host === '0.0.0.0' ? '*' : 'localhost'}:${PORT}/api/health`);
+      if (host === '0.0.0.0') {
+        console.log(`🌐 Server listening on all interfaces (0.0.0.0)`);
+      }
+      console.log(`🔧 Environment: ${process.env.NODE_ENV || 'development'}`);
+      
+      // Show startup warnings
+      if (process.env.NODE_ENV === 'production') {
+        console.log('⚠️  Production mode: Ensure proper CORS domains are configured');
+        console.log('⚠️  Ensure .env file has correct database credentials');
+      }
+    });
+  } catch (error) {
+    console.error('Failed to start server:', error);
+    process.exit(1);
+  }
+}
+
+startServer().catch(console.error);
