@@ -6,8 +6,14 @@ import jwt from 'jsonwebtoken';
 import multer from 'multer';
 import crypto from 'crypto';
 import { config } from 'dotenv';
+import { fileURLToPath } from 'url';
+import { dirname } from 'path';
 
 config();
+
+// ES Module dirname fix
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
 
 const app = express();
 const PORT = process.env.API_PORT || 3001;
@@ -744,10 +750,15 @@ app.get('/api/health', async (req, res) => {
   }
 });
 
+// Import and mount report routes
+import reportRoutes from './api-reports.js';
+app.use('/api/reports', authenticateToken, reportRoutes);
+
 // Start server
 app.listen(PORT, () => {
   console.log(`🚀 API Server running on http://localhost:${PORT}`);
   console.log(`📊 Health check: http://localhost:${PORT}/api/health`);
+  console.log(`📈 Reports API: http://localhost:${PORT}/api/reports`);
 });
 
 // Graceful shutdown
