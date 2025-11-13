@@ -1850,6 +1850,25 @@ app.post('/api/activities', authenticateToken, async (req, res) => {
         error: 'User not authenticated properly' 
       });
     }
+
+    // Check Sri Lanka time restriction (6 AM to 9 PM Sri Lanka time)
+    const now = new Date();
+    const sriLankaTime = new Date(now.getTime() + (5.5 * 60 * 60 * 1000)); // UTC + 5:30
+    const hours = sriLankaTime.getUTCHours();
+    
+    if (hours < 6 || hours >= 21) {
+      const currentTimeStr = sriLankaTime.toLocaleTimeString('en-US', {
+        timeZone: 'Asia/Colombo',
+        hour12: true,
+        hour: '2-digit',
+        minute: '2-digit'
+      });
+      
+      return res.status(403).json({
+        success: false,
+        error: `Activity creation is only allowed between 6:00 AM and 9:00 PM Sri Lanka time. Current Sri Lanka time: ${currentTimeStr}. Please try again during allowed hours.`
+      });
+    }
     const activityId = `activity_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
     
     // Determine initial status based on approval requirement
@@ -2815,6 +2834,980 @@ app.delete('/api/activity-subtasks/:id', authenticateToken, async (req, res) => 
   }
 });
 
+// ==================== ORGANIZATIONAL HIERARCHY API ====================
+
+// ===== TEAM MANAGEMENT =====
+
+// GET /api/hierarchy/teams - Get teams with optional filtering
+app.get('/api/hierarchy/teams', authenticateToken, async (req, res) => {
+  try {
+    const { zone_id, branch_id, status = 'active' } = req.query;
+    
+    let query = `
+      SELECT t.*, 
+             tl.full_name as team_leader_name,
+             tl.email as team_leader_email,
+             b.name as branch_name,
+             COUNT(tm.user_id) as member_count
+      FROM teams t
+      LEFT JOIN user_profiles tl ON t.team_leader_id = tl.id
+      LEFT JOIN branches b ON t.branch_id = b.id
+      LEFT JOIN team_members tm ON t.id = tm.team_id AND tm.status = 'active'
+      WHERE t.status = ?
+    `;
+    
+    const params = [status];
+    
+    if (zone_id) {
+      query += ` AND b.zone_id = ?`;
+      params.push(zone_id);
+    }
+    
+    if (branch_id) {
+      query += ` AND t.branch_id = ?`;
+      params.push(branch_id);
+    }
+    
+    query += ` GROUP BY t.id ORDER BY t.name`;
+    
+    const teams = await executeQuery(query, params);
+    res.json({ success: true, data: teams });
+  } catch (error) {
+    console.error('Get teams error:', error);
+    res.status(500).json({ error: 'Failed to get teams' });
+  }
+});
+
+// GET /api/hierarchy/teams/:id - Get team by ID
+app.get('/api/hierarchy/teams/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    const teams = await executeQuery(`
+      SELECT t.*, 
+             tl.full_name as team_leader_name,
+             tl.email as team_leader_email,
+             b.name as branch_name
+      FROM teams t
+      LEFT JOIN user_profiles tl ON t.team_leader_id = tl.id
+      LEFT JOIN branches b ON t.branch_id = b.id
+      WHERE t.id = ?
+    `, [id]);
+    
+    if (teams.length === 0) {
+      return res.status(404).json({ error: 'Team not found' });
+    }
+    
+    res.json({ success: true, data: teams[0] });
+  } catch (error) {
+    console.error('Get team error:', error);
+    res.status(500).json({ error: 'Failed to get team' });
+  }
+});
+
+// POST /api/hierarchy/teams - Create new team
+app.post('/api/hierarchy/teams', authenticateToken, async (req, res) => {
+  try {
+    const { name, description, team_leader_id, branch_id } = req.body;
+    
+    if (!name) {
+      return res.status(400).json({ error: 'Team name is required' });
+    }
+    
+    const teamId = generateId();
+    
+    await executeInsert(`
+      INSERT INTO teams (id, name, description, team_leader_id, branch_id, status)
+      VALUES (?, ?, ?, ?, ?, 'active')
+    `, [teamId, name, description, team_leader_id, branch_id]);
+    
+    // Update team leader's organizational info
+    if (team_leader_id) {
+      await executeUpdate(`
+        UPDATE user_profiles 
+        SET team_id = ?, organizational_level = 'team_leader'
+        WHERE id = ?
+      `, [teamId, team_leader_id]);
+    }
+    
+    res.json({ success: true, data: { id: teamId, name, description, team_leader_id, branch_id } });
+  } catch (error) {
+    console.error('Create team error:', error);
+    res.status(500).json({ error: 'Failed to create team' });
+  }
+});
+
+// PUT /api/hierarchy/teams/:id - Update team
+app.put('/api/hierarchy/teams/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, description, team_leader_id, branch_id, status } = req.body;
+    
+    const updates = [];
+    const params = [];
+    
+    if (name) {
+      updates.push('name = ?');
+      params.push(name);
+    }
+    
+    if (description !== undefined) {
+      updates.push('description = ?');
+      params.push(description);
+    }
+    
+    if (team_leader_id !== undefined) {
+      updates.push('team_leader_id = ?');
+      params.push(team_leader_id);
+    }
+    
+    if (branch_id !== undefined) {
+      updates.push('branch_id = ?');
+      params.push(branch_id);
+    }
+    
+    if (status) {
+      updates.push('status = ?');
+      params.push(status);
+    }
+    
+    if (updates.length === 0) {
+      return res.status(400).json({ error: 'No fields to update' });
+    }
+    
+    updates.push('updated_at = CURRENT_TIMESTAMP');
+    params.push(id);
+    
+    await executeUpdate(`
+      UPDATE teams SET ${updates.join(', ')} WHERE id = ?
+    `, params);
+    
+    // Update team leader's organizational info if changed
+    if (team_leader_id) {
+      await executeUpdate(`
+        UPDATE user_profiles 
+        SET team_id = ?, organizational_level = 'team_leader'
+        WHERE id = ?
+      `, [id, team_leader_id]);
+    }
+    
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Update team error:', error);
+    res.status(500).json({ error: 'Failed to update team' });
+  }
+});
+
+// DELETE /api/hierarchy/teams/:id - Delete team
+app.delete('/api/hierarchy/teams/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    // Check if team has members
+    const members = await executeQuery(`
+      SELECT COUNT(*) as count FROM team_members WHERE team_id = ? AND status = 'active'
+    `, [id]);
+    
+    if (members[0].count > 0) {
+      return res.status(400).json({ error: 'Cannot delete team with active members' });
+    }
+    
+    await executeUpdate(`UPDATE teams SET status = 'inactive' WHERE id = ?`, [id]);
+    
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Delete team error:', error);
+    res.status(500).json({ error: 'Failed to delete team' });
+  }
+});
+
+// ===== TEAM MEMBER MANAGEMENT =====
+
+// GET /api/hierarchy/teams/:id/members - Get team members
+app.get('/api/hierarchy/teams/:id/members', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    const members = await executeQuery(`
+      SELECT tm.*, up.full_name, up.email, up.employee_code
+      FROM team_members tm
+      JOIN user_profiles up ON tm.user_id = up.id
+      WHERE tm.team_id = ? AND tm.status = 'active'
+      ORDER BY tm.role, up.full_name
+    `, [id]);
+    
+    res.json({ success: true, data: members });
+  } catch (error) {
+    console.error('Get team members error:', error);
+    res.status(500).json({ error: 'Failed to get team members' });
+  }
+});
+
+// POST /api/hierarchy/teams/:id/members - Add team member
+app.post('/api/hierarchy/teams/:id/members', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { user_id, role = 'advisor' } = req.body;
+    
+    if (!user_id) {
+      return res.status(400).json({ error: 'User ID is required' });
+    }
+    
+    const memberId = generateId();
+    
+    await executeInsert(`
+      INSERT INTO team_members (id, team_id, user_id, role, status)
+      VALUES (?, ?, ?, ?, 'active')
+    `, [memberId, id, user_id, role]);
+    
+    // Update user's team assignment
+    await executeUpdate(`
+      UPDATE user_profiles 
+      SET team_id = ?, organizational_level = ?
+      WHERE id = ?
+    `, [id, role, user_id]);
+    
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Add team member error:', error);
+    res.status(500).json({ error: 'Failed to add team member' });
+  }
+});
+
+// DELETE /api/hierarchy/teams/:teamId/members/:userId - Remove team member
+app.delete('/api/hierarchy/teams/:teamId/members/:userId', authenticateToken, async (req, res) => {
+  try {
+    const { teamId, userId } = req.params;
+    
+    await executeUpdate(`
+      UPDATE team_members SET status = 'inactive' 
+      WHERE team_id = ? AND user_id = ?
+    `, [teamId, userId]);
+    
+    // Clear user's team assignment
+    await executeUpdate(`
+      UPDATE user_profiles 
+      SET team_id = NULL, organizational_level = 'advisor'
+      WHERE id = ?
+    `, [userId]);
+    
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Remove team member error:', error);
+    res.status(500).json({ error: 'Failed to remove team member' });
+  }
+});
+
+// ===== BRANCH MANAGEMENT =====
+
+// GET /api/hierarchy/branches - Get branches
+app.get('/api/hierarchy/branches', authenticateToken, async (req, res) => {
+  try {
+    const { zone_id, status = 'active' } = req.query;
+    
+    let query = `
+      SELECT b.id as branch_id,
+             b.name as branch_name,
+             b.code as branch_code,
+             b.address as branch_address,
+             b.zone_id,
+             b.branch_manager_id,
+             b.status,
+             b.created_at,
+             b.updated_at,
+             bm.full_name as branch_manager_name,
+             bm.email as branch_manager_email,
+             z.name as zone_name,
+             COUNT(DISTINCT t.id) as team_count,
+             COUNT(DISTINCT tm.user_id) as member_count
+      FROM branches b
+      LEFT JOIN user_profiles bm ON b.branch_manager_id = bm.id
+      LEFT JOIN zones z ON b.zone_id = z.id
+      LEFT JOIN teams t ON b.id = t.branch_id AND t.status = 'active'
+      LEFT JOIN team_members tm ON t.id = tm.team_id AND tm.status = 'active'
+      WHERE b.status = ?
+    `;
+    
+    const params = [status];
+    
+    if (zone_id) {
+      query += ` AND b.zone_id = ?`;
+      params.push(zone_id);
+    }
+    
+    query += ` GROUP BY b.id ORDER BY b.name`;
+    
+    const branches = await executeQuery(query, params);
+    res.json({ success: true, data: branches });
+  } catch (error) {
+    console.error('Get branches error:', error);
+    res.status(500).json({ error: 'Failed to get branches' });
+  }
+});
+
+// POST /api/hierarchy/branches - Create branch
+app.post('/api/hierarchy/branches', authenticateToken, async (req, res) => {
+  try {
+    const { name, code, address, branch_manager_id, zone_id } = req.body;
+    
+    if (!name) {
+      return res.status(400).json({ error: 'Branch name is required' });
+    }
+    
+    const branchId = generateId();
+    
+    await executeInsert(`
+      INSERT INTO branches (id, name, code, address, branch_manager_id, zone_id, status)
+      VALUES (?, ?, ?, ?, ?, ?, 'active')
+    `, [branchId, name, code, address, branch_manager_id, zone_id]);
+    
+    // Update branch manager's organizational info
+    if (branch_manager_id) {
+      await executeUpdate(`
+        UPDATE user_profiles 
+        SET branch_id = ?, organizational_level = 'branch_manager'
+        WHERE id = ?
+      `, [branchId, branch_manager_id]);
+    }
+    
+    res.json({ success: true, data: { id: branchId, name, code, address, branch_manager_id, zone_id } });
+  } catch (error) {
+    console.error('Create branch error:', error);
+    res.status(500).json({ error: 'Failed to create branch' });
+  }
+});
+
+// PUT /api/hierarchy/branches/:id - Update branch
+app.put('/api/hierarchy/branches/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, code, address, branch_manager_id, zone_id, status } = req.body;
+    
+    const updates = [];
+    const params = [];
+    
+    if (name) {
+      updates.push('name = ?');
+      params.push(name);
+    }
+    
+    if (code !== undefined) {
+      updates.push('code = ?');
+      params.push(code);
+    }
+    
+    if (address !== undefined) {
+      updates.push('address = ?');
+      params.push(address);
+    }
+    
+    if (branch_manager_id !== undefined) {
+      updates.push('branch_manager_id = ?');
+      params.push(branch_manager_id);
+    }
+    
+    if (zone_id !== undefined) {
+      updates.push('zone_id = ?');
+      params.push(zone_id);
+    }
+    
+    if (status) {
+      updates.push('status = ?');
+      params.push(status);
+    }
+    
+    if (updates.length === 0) {
+      return res.status(400).json({ error: 'No fields to update' });
+    }
+    
+    updates.push('updated_at = CURRENT_TIMESTAMP');
+    params.push(id);
+    
+    await executeUpdate(`
+      UPDATE branches SET ${updates.join(', ')} WHERE id = ?
+    `, params);
+    
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Update branch error:', error);
+    res.status(500).json({ error: 'Failed to update branch' });
+  }
+});
+
+// DELETE /api/hierarchy/branches/:id - Delete branch
+app.delete('/api/hierarchy/branches/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    // Check if branch has teams
+    const teams = await executeQuery(`
+      SELECT COUNT(*) as count FROM teams WHERE branch_id = ? AND status = 'active'
+    `, [id]);
+    
+    if (teams[0].count > 0) {
+      return res.status(400).json({ error: 'Cannot delete branch with active teams' });
+    }
+    
+    await executeUpdate(`UPDATE branches SET status = 'inactive' WHERE id = ?`, [id]);
+    
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Delete branch error:', error);
+    res.status(500).json({ error: 'Failed to delete branch' });
+  }
+});
+
+// ===== HIERARCHY VIEWS =====
+
+// GET /api/hierarchy/activities - Get activities with hierarchy context
+app.get('/api/hierarchy/activities', authenticateToken, async (req, res) => {
+  try {
+    const { user_id, team_id, branch_id, zone_id } = req.query;
+    
+    let query = `
+      SELECT 
+        al.*,
+        up.full_name as user_name,
+        up.email as user_email,
+        up.employee_code,
+        up.organizational_level,
+        t.name as team_name,
+        b.name as branch_name,
+        z.name as zone_name,
+        r.name as region_name
+      FROM activity_logs al
+      JOIN user_profiles up ON al.user_id = up.id
+      LEFT JOIN teams t ON al.team_id = t.id
+      LEFT JOIN branches b ON al.branch_id = b.id
+      LEFT JOIN zones z ON al.zone_id = z.id
+      LEFT JOIN regions r ON al.region_id = r.id
+      WHERE 1=1
+    `;
+    
+    const params = [];
+    
+    if (user_id) {
+      query += ` AND al.user_id = ?`;
+      params.push(user_id);
+    }
+    
+    if (team_id) {
+      query += ` AND al.team_id = ?`;
+      params.push(team_id);
+    }
+    
+    if (branch_id) {
+      query += ` AND al.branch_id = ?`;
+      params.push(branch_id);
+    }
+    
+    if (zone_id) {
+      query += ` AND al.zone_id = ?`;
+      params.push(zone_id);
+    }
+    
+    query += ` ORDER BY al.created_at DESC`;
+    
+    const activities = await executeQuery(query, params);
+    
+    res.json({ success: true, data: activities });
+  } catch (error) {
+    console.error('Get hierarchy activities error:', error);
+    res.status(500).json({ error: 'Failed to get activities' });
+  }
+});
+
+// GET /api/hierarchy/users - Get users with hierarchy context
+app.get('/api/hierarchy/users', authenticateToken, async (req, res) => {
+  try {
+    const { team_id, branch_id, zone_id } = req.query;
+    
+    let query = `
+      SELECT 
+        up.*,
+        t.name as team_name,
+        b.name as branch_name,
+        z.name as zone_name,
+        r.name as region_name
+      FROM user_profiles up
+      LEFT JOIN teams t ON up.team_id = t.id
+      LEFT JOIN branches b ON up.branch_id = b.id
+      LEFT JOIN zones z ON up.zone_id = z.id
+      LEFT JOIN regions r ON up.region_id = r.id
+      WHERE up.status = 'active'
+    `;
+    
+    const params = [];
+    
+    if (team_id) {
+      query += ` AND up.team_id = ?`;
+      params.push(team_id);
+    }
+    
+    if (branch_id) {
+      query += ` AND up.branch_id = ?`;
+      params.push(branch_id);
+    }
+    
+    if (zone_id) {
+      query += ` AND up.zone_id = ?`;
+      params.push(zone_id);
+    }
+    
+    query += ` ORDER BY up.full_name`;
+    
+    const users = await executeQuery(query, params);
+    
+    res.json({ success: true, data: users });
+  } catch (error) {
+    console.error('Get hierarchy users error:', error);
+    res.status(500).json({ error: 'Failed to get users' });
+  }
+});
+
+// GET /api/hierarchy/views/teams - Get team hierarchy view
+app.get('/api/hierarchy/views/teams', authenticateToken, async (req, res) => {
+  try {
+    const { zone_id, branch_id } = req.query;
+    
+    let query = `
+      SELECT * FROM team_hierarchy_view
+      WHERE 1=1
+    `;
+    
+    const params = [];
+    
+    if (zone_id) {
+      query += ` AND zone_id = ?`;
+      params.push(zone_id);
+    }
+    
+    if (branch_id) {
+      query += ` AND branch_id = ?`;
+      params.push(branch_id);
+    }
+    
+    query += ` ORDER BY team_name`;
+    
+    const teams = await executeQuery(query, params);
+    res.json({ success: true, data: teams });
+  } catch (error) {
+    console.error('Get team hierarchy error:', error);
+    res.status(500).json({ error: 'Failed to get team hierarchy' });
+  }
+});
+
+// GET /api/hierarchy/views/branches - Get branch hierarchy view
+app.get('/api/hierarchy/views/branches', authenticateToken, async (req, res) => {
+  try {
+    const { zone_id } = req.query;
+    
+    let query = `
+      SELECT * FROM branch_hierarchy_view
+      WHERE 1=1
+    `;
+    
+    const params = [];
+    
+    if (zone_id) {
+      query += ` AND zone_id = ?`;
+      params.push(zone_id);
+    }
+    
+    query += ` ORDER BY branch_name`;
+    
+    const branches = await executeQuery(query, params);
+    res.json({ success: true, data: branches });
+  } catch (error) {
+    console.error('Get branch hierarchy error:', error);
+    res.status(500).json({ error: 'Failed to get branch hierarchy' });
+  }
+});
+
+// ===== DASHBOARD DATA =====
+
+// GET /api/hierarchy/dashboard/team/:id - Get team dashboard data
+app.get('/api/hierarchy/dashboard/team/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    // Get team info
+    const teams = await executeQuery(`SELECT * FROM team_hierarchy_view WHERE team_id = ?`, [id]);
+    if (teams.length === 0) {
+      return res.status(404).json({ error: 'Team not found' });
+    }
+    
+    // Get team members
+    const members = await executeQuery(`
+      SELECT up.*, tm.role as team_role
+      FROM user_profiles up
+      JOIN team_members tm ON up.id = tm.user_id
+      WHERE tm.team_id = ? AND tm.status = 'active'
+    `, [id]);
+    
+    // Get team activities
+    const activities = await executeQuery(`
+      SELECT al.*, up.full_name as user_name
+      FROM activity_logs al
+      JOIN user_profiles up ON al.user_id = up.id
+      WHERE al.team_id = ?
+      ORDER BY al.created_at DESC
+      LIMIT 50
+    `, [id]);
+    
+    // Get performance metrics
+    const metrics = await executeQuery(`
+      SELECT 
+        COUNT(*) as total_activities,
+        SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) as pending_activities,
+        SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END) as approved_activities,
+        SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END) as rejected_activities
+      FROM activity_logs
+      WHERE team_id = ?
+    `, [id]);
+    
+    const dashboardData = {
+      team: teams[0],
+      members,
+      activities,
+      performance_metrics: metrics[0] || {
+        total_activities: 0,
+        pending_activities: 0,
+        approved_activities: 0,
+        rejected_activities: 0
+      }
+    };
+    
+    res.json({ success: true, data: dashboardData });
+  } catch (error) {
+    console.error('Get team dashboard error:', error);
+    res.status(500).json({ error: 'Failed to get team dashboard' });
+  }
+});
+
+// GET /api/hierarchy/dashboard/branch/:id - Get branch dashboard data
+app.get('/api/hierarchy/dashboard/branch/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    // Get branch info
+    const branches = await executeQuery(`SELECT * FROM branch_hierarchy_view WHERE branch_id = ?`, [id]);
+    if (branches.length === 0) {
+      return res.status(404).json({ error: 'Branch not found' });
+    }
+    
+    // Get branch teams
+    const teams = await executeQuery(`SELECT * FROM team_hierarchy_view WHERE branch_id = ?`, [id]);
+    
+    // Get all branch members
+    const members = await executeQuery(`
+      SELECT up.*, tm.role as team_role, t.name as team_name
+      FROM user_profiles up
+      LEFT JOIN team_members tm ON up.id = tm.user_id AND tm.status = 'active'
+      LEFT JOIN teams t ON tm.team_id = t.id
+      WHERE up.branch_id = ? AND up.status = 'active'
+    `, [id]);
+    
+    // Get branch activities
+    const activities = await executeQuery(`
+      SELECT al.*, up.full_name as user_name, t.name as team_name
+      FROM activity_logs al
+      JOIN user_profiles up ON al.user_id = up.id
+      LEFT JOIN teams t ON al.team_id = t.id
+      WHERE al.branch_id = ?
+      ORDER BY al.created_at DESC
+      LIMIT 100
+    `, [id]);
+    
+    // Get performance metrics
+    const metrics = await executeQuery(`
+      SELECT 
+        COUNT(DISTINCT t.id) as total_teams,
+        COUNT(DISTINCT tm.user_id) as total_members,
+        COUNT(al.id) as total_activities,
+        SUM(CASE WHEN al.status = 'pending' THEN 1 ELSE 0 END) as pending_approvals
+      FROM teams t
+      LEFT JOIN team_members tm ON t.id = tm.team_id AND tm.status = 'active'
+      LEFT JOIN activity_logs al ON t.id = al.team_id
+      WHERE t.branch_id = ? AND t.status = 'active'
+    `, [id]);
+    
+    const dashboardData = {
+      branch: branches[0],
+      teams,
+      all_members: members,
+      activities,
+      performance_metrics: metrics[0] || {
+        total_teams: 0,
+        total_members: 0,
+        total_activities: 0,
+        pending_approvals: 0
+      }
+    };
+    
+    res.json({ success: true, data: dashboardData });
+  } catch (error) {
+    console.error('Get branch dashboard error:', error);
+    res.status(500).json({ error: 'Failed to get branch dashboard' });
+  }
+});
+
+// ===== USER HIERARCHY MANAGEMENT =====
+
+// GET /api/hierarchy/users - Get users with hierarchy context
+app.get('/api/hierarchy/users', authenticateToken, async (req, res) => {
+  try {
+    const { organizational_level, zone_id, branch_id, team_id, status = 'active' } = req.query;
+    
+    let query = `
+      SELECT up.*, 
+             t.name as team_name,
+             b.name as branch_name,
+             z.name as zone_name,
+             manager.full_name as manager_name
+      FROM user_profiles up
+      LEFT JOIN teams t ON up.team_id = t.id
+      LEFT JOIN branches b ON up.branch_id = b.id
+      LEFT JOIN zones z ON up.zone_id = z.id
+      LEFT JOIN user_profiles manager ON up.reports_to = manager.id
+      WHERE up.status = ?
+    `;
+    
+    const params = [status];
+    
+    if (organizational_level) {
+      query += ` AND up.organizational_level = ?`;
+      params.push(organizational_level);
+    }
+    
+    if (zone_id) {
+      query += ` AND up.zone_id = ?`;
+      params.push(zone_id);
+    }
+    
+    if (branch_id) {
+      query += ` AND up.branch_id = ?`;
+      params.push(branch_id);
+    }
+    
+    if (team_id) {
+      query += ` AND up.team_id = ?`;
+      params.push(team_id);
+    }
+    
+    query += ` ORDER BY up.organizational_level DESC, up.full_name`;
+    
+    const users = await executeQuery(query, params);
+    res.json({ success: true, data: users });
+  } catch (error) {
+    console.error('Get users with hierarchy error:', error);
+    res.status(500).json({ error: 'Failed to get users with hierarchy' });
+  }
+});
+
+// PUT /api/hierarchy/users/:id - Update user hierarchy
+app.put('/api/hierarchy/users/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { organizational_level, team_id, branch_id, region_id, zone_id, reports_to } = req.body;
+    
+    const updates = [];
+    const params = [];
+    
+    if (organizational_level) {
+      updates.push('organizational_level = ?');
+      params.push(organizational_level);
+    }
+    
+    if (team_id !== undefined) {
+      updates.push('team_id = ?');
+      params.push(team_id);
+    }
+    
+    if (branch_id !== undefined) {
+      updates.push('branch_id = ?');
+      params.push(branch_id);
+    }
+    
+    if (region_id !== undefined) {
+      updates.push('region_id = ?');
+      params.push(region_id);
+    }
+    
+    if (zone_id !== undefined) {
+      updates.push('zone_id = ?');
+      params.push(zone_id);
+    }
+    
+    if (reports_to !== undefined) {
+      updates.push('reports_to = ?');
+      params.push(reports_to);
+    }
+    
+    if (updates.length === 0) {
+      return res.status(400).json({ error: 'No fields to update' });
+    }
+    
+    updates.push('updated_at = CURRENT_TIMESTAMP');
+    params.push(id);
+    
+    await executeUpdate(`
+      UPDATE user_profiles SET ${updates.join(', ')} WHERE id = ?
+    `, params);
+    
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Update user hierarchy error:', error);
+    res.status(500).json({ error: 'Failed to update user hierarchy' });
+  }
+});
+
+// GET /api/hierarchy/users/:id/subordinates - Get user's subordinates
+app.get('/api/hierarchy/users/:id/subordinates', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    const subordinates = await executeQuery(`
+      SELECT up.*, 
+             t.name as team_name,
+             b.name as branch_name,
+             z.name as zone_name
+      FROM user_profiles up
+      LEFT JOIN teams t ON up.team_id = t.id
+      LEFT JOIN branches b ON up.branch_id = b.id
+      LEFT JOIN zones z ON up.zone_id = z.id
+      WHERE up.reports_to = ? AND up.status = 'active'
+      ORDER BY up.organizational_level DESC, up.full_name
+    `, [id]);
+    
+    res.json({ success: true, data: subordinates });
+  } catch (error) {
+    console.error('Get subordinates error:', error);
+    res.status(500).json({ error: 'Failed to get subordinates' });
+  }
+});
+
+// ===== ACTIVITY MANAGEMENT WITH HIERARCHY =====
+
+// GET /api/hierarchy/activities - Get activities with hierarchy context
+app.get('/api/hierarchy/activities', authenticateToken, async (req, res) => {
+  try {
+    const { zone_id, branch_id, team_id, status, category, date_from, date_to } = req.query;
+    
+    let query = `
+      SELECT al.*, 
+             up.full_name as user_name,
+             up.employee_code,
+             t.name as team_name,
+             b.name as branch_name,
+             z.name as zone_name,
+             approver.full_name as approver_name
+      FROM activity_logs al
+      JOIN user_profiles up ON al.user_id = up.id
+      LEFT JOIN teams t ON al.team_id = t.id
+      LEFT JOIN branches b ON al.branch_id = b.id
+      LEFT JOIN zones z ON al.zone_id = z.id
+      LEFT JOIN user_profiles approver ON al.approved_by = approver.id
+      WHERE 1=1
+    `;
+    
+    const params = [];
+    
+    if (zone_id) {
+      query += ` AND al.zone_id = ?`;
+      params.push(zone_id);
+    }
+    
+    if (branch_id) {
+      query += ` AND al.branch_id = ?`;
+      params.push(branch_id);
+    }
+    
+    if (team_id) {
+      query += ` AND al.team_id = ?`;
+      params.push(team_id);
+    }
+    
+    if (status) {
+      query += ` AND al.status = ?`;
+      params.push(status);
+    }
+    
+    if (category) {
+      query += ` AND al.category = ?`;
+      params.push(category);
+    }
+    
+    if (date_from) {
+      query += ` AND al.created_at >= ?`;
+      params.push(date_from);
+    }
+    
+    if (date_to) {
+      query += ` AND al.created_at <= ?`;
+      params.push(date_to);
+    }
+    
+    query += ` ORDER BY al.created_at DESC LIMIT 200`;
+    
+    const activities = await executeQuery(query, params);
+    res.json({ success: true, data: activities });
+  } catch (error) {
+    console.error('Get activities with hierarchy error:', error);
+    res.status(500).json({ error: 'Failed to get activities with hierarchy' });
+  }
+});
+
+// POST /api/hierarchy/activities/:id/approve - Approve activity
+app.post('/api/hierarchy/activities/:id/approve', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { notes } = req.body;
+    const approverId = req.user?.id || req.user?.userId;
+    
+    await executeUpdate(`
+      UPDATE activity_logs 
+      SET status = 'approved', 
+          approved_by = ?, 
+          approved_at = CURRENT_TIMESTAMP,
+          notes = COALESCE(CONCAT(COALESCE(notes, ''), '\n\nApproval Notes: ', ?), notes)
+      WHERE id = ?
+    `, [approverId, notes || 'Approved', id]);
+    
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Approve activity error:', error);
+    res.status(500).json({ error: 'Failed to approve activity' });
+  }
+});
+
+// POST /api/hierarchy/activities/:id/reject - Reject activity
+app.post('/api/hierarchy/activities/:id/reject', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { reason } = req.body;
+    const approverId = req.user?.id || req.user?.userId;
+    
+    if (!reason) {
+      return res.status(400).json({ error: 'Rejection reason is required' });
+    }
+    
+    await executeUpdate(`
+      UPDATE activity_logs 
+      SET status = 'rejected', 
+          approved_by = ?, 
+          rejected_at = CURRENT_TIMESTAMP,
+          rejection_reason = ?
+      WHERE id = ?
+    `, [approverId, reason, id]);
+    
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Reject activity error:', error);
+    res.status(500).json({ error: 'Failed to reject activity' });
+  }
+});
+
 // Simple test endpoint
 app.get('/api/test-content', async (req, res) => {
   try {
@@ -2822,6 +3815,159 @@ app.get('/api/test-content', async (req, res) => {
   } catch (error) {
     console.error('Test endpoint error:', error);
     res.status(500).json({ error: 'Test endpoint failed' });
+  }
+});
+
+// ===== TEAM MANAGEMENT =====
+
+// POST /api/hierarchy/teams - Create team
+app.post('/api/hierarchy/teams', authenticateToken, async (req, res) => {
+  try {
+    const { name, description, branch_id, status = 'active' } = req.body;
+    
+    if (!name) {
+      return res.status(400).json({ error: 'Team name is required' });
+    }
+    
+    const teamId = generateId();
+    
+    await executeUpdate(`
+      INSERT INTO teams (id, name, description, branch_id, status)
+      VALUES (?, ?, ?, ?, ?)
+    `, [teamId, name, description, branch_id || null, status]);
+    
+    res.json({ success: true, id: teamId });
+  } catch (error) {
+    console.error('Create team error:', error);
+    res.status(500).json({ error: 'Failed to create team' });
+  }
+});
+
+// PUT /api/hierarchy/teams/:id - Update team
+app.put('/api/hierarchy/teams/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, description, branch_id, status } = req.body;
+    
+    if (!name) {
+      return res.status(400).json({ error: 'Team name is required' });
+    }
+    
+    await executeUpdate(`
+      UPDATE teams 
+      SET name = ?, description = ?, branch_id = ?, status = ?
+      WHERE id = ?
+    `, [name, description, branch_id || null, status || 'active', id]);
+    
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Update team error:', error);
+    res.status(500).json({ error: 'Failed to update team' });
+  }
+});
+
+// DELETE /api/hierarchy/teams/:id - Delete team
+app.delete('/api/hierarchy/teams/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    // Check if team has members
+    const members = await executeQuery(`
+      SELECT COUNT(*) as count FROM team_members WHERE team_id = ? AND status = 'active'
+    `, [id]);
+    
+    if (members[0].count > 0) {
+      return res.status(400).json({ error: 'Cannot delete team with active members' });
+    }
+    
+    await executeUpdate(`UPDATE teams SET status = 'inactive' WHERE id = ?`, [id]);
+    
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Delete team error:', error);
+    res.status(500).json({ error: 'Failed to delete team' });
+  }
+});
+
+// ===== TEAM MEMBER MANAGEMENT =====
+
+// POST /api/hierarchy/teams/:teamId/members - Add team member
+app.post('/api/hierarchy/teams/:teamId/members', authenticateToken, async (req, res) => {
+  try {
+    const { teamId } = req.params;
+    const { user_id, role } = req.body;
+    
+    if (!user_id || !role) {
+      return res.status(400).json({ error: 'User ID and role are required' });
+    }
+    
+    // Check if user is already a member
+    const existing = await executeQuery(`
+      SELECT id FROM team_members WHERE team_id = ? AND user_id = ? AND status = 'active'
+    `, [teamId, user_id]);
+    
+    if (existing.length > 0) {
+      return res.status(400).json({ error: 'User is already a team member' });
+    }
+    
+    const memberId = generateId();
+    
+    await executeUpdate(`
+      INSERT INTO team_members (id, team_id, user_id, role, status, joined_at)
+      VALUES (?, ?, ?, ?, 'active', NOW())
+    `, [memberId, teamId, user_id, role]);
+    
+    res.json({ success: true, id: memberId });
+  } catch (error) {
+    console.error('Add team member error:', error);
+    res.status(500).json({ error: 'Failed to add team member' });
+  }
+});
+
+// DELETE /api/hierarchy/teams/:teamId/members/:userId - Remove team member
+app.delete('/api/hierarchy/teams/:teamId/members/:userId', authenticateToken, async (req, res) => {
+  try {
+    const { teamId, userId } = req.params;
+    
+    await executeUpdate(`
+      UPDATE team_members SET status = 'inactive' 
+      WHERE team_id = ? AND user_id = ?
+    `, [teamId, userId]);
+    
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Remove team member error:', error);
+    res.status(500).json({ error: 'Failed to remove team member' });
+  }
+});
+
+// PUT /api/hierarchy/teams/:teamId/leader - Assign team leader
+app.put('/api/hierarchy/teams/:teamId/leader', authenticateToken, async (req, res) => {
+  try {
+    const { teamId } = req.params;
+    const { leader_id } = req.body;
+    
+    if (!leader_id) {
+      return res.status(400).json({ error: 'Leader ID is required' });
+    }
+    
+    // Check if user is a team member
+    const member = await executeQuery(`
+      SELECT id FROM team_members WHERE team_id = ? AND user_id = ? AND status = 'active'
+    `, [teamId, leader_id]);
+    
+    if (member.length === 0) {
+      return res.status(400).json({ error: 'User must be a team member to be assigned as leader' });
+    }
+    
+    await executeUpdate(`
+      UPDATE teams SET team_leader_id = ? WHERE id = ?
+    `, [leader_id, teamId]);
+    
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Assign team leader error:', error);
+    res.status(500).json({ error: 'Failed to assign team leader' });
   }
 });
 

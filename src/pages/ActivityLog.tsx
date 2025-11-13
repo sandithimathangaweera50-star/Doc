@@ -24,7 +24,7 @@ import {
   ACTIVITY_CATEGORY_LABELS,
   STATUS_LABELS
 } from '../lib/activity.types';
-import { CheckCircle, XCircle, ArrowUpCircle, Clock, Eye, Filter, Search, Plus, Settings, User, Trash2, Edit } from 'lucide-react';
+import { CheckCircle, XCircle, ArrowUpCircle, Clock, Eye, Filter, Search, Plus, Settings, User, Trash2, Edit, Building2, Users } from 'lucide-react';
 import { ActivityApprovalPanel, CreateActivityForm } from '../components/activities';
 
 interface ActivityLogProps {
@@ -64,24 +64,34 @@ const ActivityLogComponent: React.FC<ActivityLogProps> = ({ isMobile = false }) 
     try {
       setLoading(true);
       setError(null);
-      const response = await activityService.getActivities(memoizedFilters, currentPage, perPage, user.id);
       
-      if (response.success && response.data) {
-        // Filter out activities created by the current user from the main view
-        // Users should only see activities created by their subordinates
-        const allActivities = response.data?.activities || [];
+      // Use hierarchy service to get activities with team context
+      const API_BASE = window.location.hostname.includes('deltadevelops.com') 
+        ? 'https://lolc-api.deltadevelops.com/api' 
+        : 'http://localhost:3001/api';
         
-        const filteredActivities = {
-          ...response.data,
-          activities: allActivities.filter(activity => {
-            const isNotCreatedByUser = activity.user_id !== user?.id && activity.user_id !== user?.userId;
-            return isNotCreatedByUser;
-          })
+      const response = await fetch(`${API_BASE}/hierarchy/activities`, {
+        headers: {
+          'Authorization': `Bearer ${localStorage.getItem('auth_token')}`
+        }
+      });
+      
+      if (response.ok) {
+        const result = await response.json();
+        const activitiesData = result.data || result || [];
+        
+        // Format for the existing component structure
+        const formattedData = {
+          activities: activitiesData,
+          total: activitiesData.length,
+          page: currentPage,
+          per_page: perPage,
+          total_pages: Math.ceil(activitiesData.length / perPage)
         };
         
-        setActivities(filteredActivities);
+        setActivities(formattedData);
       } else {
-        setError(response.error || 'Failed to load activities');
+        setError('Failed to load activities');
       }
     } catch (error) {
       console.error('Failed to load activities:', error);
@@ -97,18 +107,34 @@ const ActivityLogComponent: React.FC<ActivityLogProps> = ({ isMobile = false }) 
     try {
       setLoading(true);
       setError(null);
-      const response = await activityService.getActivities(memoizedFilters, currentPage, perPage, user.id);
-      if (response.success && response.data) {
+      
+      // Use hierarchy service to get user's activities
+      const API_BASE = window.location.hostname.includes('deltadevelops.com') 
+        ? 'https://lolc-api.deltadevelops.com/api' 
+        : 'http://localhost:3001/api';
+        
+      const response = await fetch(`${API_BASE}/hierarchy/activities?user_id=${user.id}`, {
+        headers: {
+          'Authorization': `Bearer ${localStorage.getItem('auth_token')}`
+        }
+      });
+      
+      if (response.ok) {
+        const result = await response.json();
+        const activitiesData = result.data || result || [];
+        
         // Show only activities created by the current user
         const myCreatedActivities = {
-          ...response.data,
-          activities: response.data?.activities?.filter(activity => 
-            activity.user_id === user?.id || activity.user_id === user?.userId
-          ) || []
+          activities: activitiesData.filter(activity => activity.user_id === user.id),
+          total: activitiesData.filter(activity => activity.user_id === user.id).length,
+          page: currentPage,
+          per_page: perPage,
+          total_pages: Math.ceil(activitiesData.filter(activity => activity.user_id === user.id).length / perPage)
         };
+        
         setMyActivities(myCreatedActivities);
       } else {
-        setError(response.error || 'Failed to load my activities');
+        setError('Failed to load my activities');
       }
     } catch (error) {
       console.error('Failed to load my activities:', error);
@@ -636,7 +662,7 @@ const ActivityLogComponent: React.FC<ActivityLogProps> = ({ isMobile = false }) 
                             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
                           </svg>
                           <span className="truncate">
-                            Created by: <span className="font-medium text-gray-700">{activity.user?.full_name || 'System Administrator'}</span>
+                            Created by: <span className="font-medium text-gray-700">{activity.user_name || activity.user?.full_name || 'Unknown User'}</span>
                           </span>
                         </div>
                         <span className="hidden sm:inline text-gray-300">|</span>
@@ -889,7 +915,7 @@ const ActivityLogComponent: React.FC<ActivityLogProps> = ({ isMobile = false }) 
                               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
                             </svg>
                             <span className="truncate">
-                              Created by: <span className="font-medium text-gray-700">{activity.user?.full_name || 'System Administrator'}</span>
+                              Created by: <span className="font-medium text-gray-700">{activity.user_name || activity.user?.full_name || 'Unknown User'}</span>
                             </span>
                           </div>
                           <span className="hidden sm:inline text-gray-300">|</span>

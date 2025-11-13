@@ -110,10 +110,37 @@ export const ActivityLogging: React.FC<ActivityLoggingProps> = ({ isMobile = fal
     }
   };
 
+  const checkSriLankaTimeRestriction = () => {
+    // Get current time in Sri Lanka timezone (UTC+5:30)
+    const now = new Date();
+    const sriLankaTime = new Date(now.getTime() + (5.5 * 60 * 60 * 1000)); // UTC + 5:30
+    const hours = sriLankaTime.getUTCHours();
+    
+    // Check if current time is between 6 AM (6) and 9 PM (21) Sri Lanka time
+    if (hours < 6 || hours >= 21) {
+      const currentTimeStr = sriLankaTime.toLocaleTimeString('en-US', {
+        timeZone: 'Asia/Colombo',
+        hour12: true,
+        hour: '2-digit',
+        minute: '2-digit'
+      });
+      
+      throw new Error(
+        `Activity creation is only allowed between 6:00 AM and 9:00 PM Sri Lanka time. ` +
+        `Current Sri Lanka time: ${currentTimeStr}. Please try again during allowed hours.`
+      );
+    }
+  };
+
   const handleSubmit = async () => {
     if (!user) return;
 
     await submitForm(async (data) => {
+      // Check Sri Lanka time restriction for new activities
+      if (!editingActivity) {
+        checkSriLankaTimeRestriction();
+      }
+
       const response = editingActivity
         ? await activityService.updateActivity(editingActivity.id, data, user.id)
         : await activityService.createActivity(data, user.id);

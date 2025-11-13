@@ -14,9 +14,10 @@ import {
   FileText,
   Activity,
   Cog,
+  Building2,
+  UserCheck,
 } from 'lucide-react';
 import { Button } from '../ui/Button';
-import { PermissionGate } from '../PermissionGate';
 
 interface DashboardLayoutProps {
   children: React.ReactNode;
@@ -36,6 +37,9 @@ export function DashboardLayout({ children }: DashboardLayoutProps) {
   const navigation = [
     { name: 'Dashboard', href: '/dashboard', icon: Home, permission: null },
     { name: 'Activity Log', href: '/activity-log', icon: Activity, permission: null },
+    { name: 'Organization Hierarchy', href: '/hierarchy', icon: Building2, permission: null },
+    { name: 'Team Management', href: '/hierarchy/teams', icon: UserCheck, permission: null },
+    { name: 'Branch Management', href: '/hierarchy/branches', icon: Building2, permission: null },
     { name: 'Level Management', href: '/admin/levels', icon: Layers, permission: 'admin.manage' },
     { name: 'Role Management', href: '/admin/roles', icon: Lock, permission: 'admin.manage' },
     { name: 'User Management', href: '/admin/users', icon: Users, permission: 'admin.manage' },

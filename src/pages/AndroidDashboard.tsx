@@ -7,7 +7,7 @@ import { BottomNavigation } from '../components/navigation/BottomNavigation';
 import { DashboardOverview } from '../components/DashboardOverview';
 import { RecentActivities } from '../components/RecentActivities';
 import { formatUserLevel, formatUserLevelText } from '../lib/utils';
-import { Shield, Users, Lock, FileText, Layers, Activity, Settings } from 'lucide-react';
+import { Shield, Users, Lock, FileText, Layers, Activity, Settings, Building2, UserCheck } from 'lucide-react';
 
 export function AndroidDashboard() {
   const { profile, roles, level } = useAuth();
@@ -123,6 +123,22 @@ export function AndroidDashboard() {
               >
                 <Activity className="h-5 w-5" />
                 <span className="font-medium">View Activity Log</span>
+              </button>
+
+              <button
+                onClick={() => navigate('/android/hierarchy')}
+                className="w-full flex items-center gap-3 p-4 bg-gradient-to-r from-indigo-500 to-indigo-600 text-white rounded-lg active:from-indigo-600 active:to-indigo-700"
+              >
+                <Building2 className="h-5 w-5" />
+                <span className="font-medium">Organization Hierarchy</span>
+              </button>
+
+              <button
+                onClick={() => navigate('/android/hierarchy/teams')}
+                className="w-full flex items-center gap-3 p-4 bg-gradient-to-r from-teal-500 to-teal-600 text-white rounded-lg active:from-teal-600 active:to-teal-700"
+              >
+                <UserCheck className="h-5 w-5" />
+                <span className="font-medium">Team Management</span>
               </button>
 
               <PermissionGate permission="admin.manage">

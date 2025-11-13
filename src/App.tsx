@@ -20,6 +20,12 @@ import { MobileActivity } from './pages/MobileActivity';
 import { Settings } from './pages/Settings';
 import { ActivitySettings } from './pages/ActivitySettings';
 import { Unauthorized } from './pages/Unauthorized';
+import { HierarchyDashboard } from './pages/hierarchy/HierarchyDashboard';
+import { TeamManagement } from './pages/hierarchy/TeamManagementNew';
+import { TeamDetails } from './pages/hierarchy/TeamDetails';
+import { BranchManagement } from './pages/hierarchy/BranchManagement';
+import { ActivityViewer } from './pages/hierarchy/ActivityViewer';
+import { TestHierarchy } from './pages/hierarchy/TestHierarchy';
 
 function App() {
   return (
@@ -114,6 +120,22 @@ function App() {
             <ProtectedRoute permission="admin.manage">
               <AndroidPageWrapper title="Activity Settings">
                 <ActivitySettings />
+              </AndroidPageWrapper>
+            </ProtectedRoute>
+          } />
+
+          <Route path="/android/hierarchy" element={
+            <ProtectedRoute>
+              <AndroidPageWrapper title="Organization Hierarchy">
+                <HierarchyDashboard />
+              </AndroidPageWrapper>
+            </ProtectedRoute>
+          } />
+
+          <Route path="/android/hierarchy/teams" element={
+            <ProtectedRoute>
+              <AndroidPageWrapper title="Team Management">
+                <TeamManagement />
               </AndroidPageWrapper>
             </ProtectedRoute>
           } />
@@ -224,6 +246,72 @@ function App() {
               <ProtectedRoute permission="admin.manage">
                 <DashboardLayout>
                   <ActivitySettings />
+                </DashboardLayout>
+              </ProtectedRoute>
+            }
+          />
+
+          <Route
+            path="/hierarchy"
+            element={
+              <ProtectedRoute>
+                <DashboardLayout>
+                  <HierarchyDashboard />
+                </DashboardLayout>
+              </ProtectedRoute>
+            }
+          />
+
+          <Route
+            path="/hierarchy/teams"
+            element={
+              <ProtectedRoute>
+                <DashboardLayout>
+                  <TeamManagement />
+                </DashboardLayout>
+              </ProtectedRoute>
+            }
+          />
+
+          <Route
+            path="/hierarchy/team-details"
+            element={
+              <ProtectedRoute>
+                <DashboardLayout>
+                  <TeamDetails />
+                </DashboardLayout>
+              </ProtectedRoute>
+            }
+          />
+
+          <Route
+            path="/hierarchy/branches"
+            element={
+              <ProtectedRoute>
+                <DashboardLayout>
+                  <BranchManagement />
+                </DashboardLayout>
+              </ProtectedRoute>
+            }
+          />
+
+          <Route
+            path="/hierarchy/activities"
+            element={
+              <ProtectedRoute>
+                <DashboardLayout>
+                  <ActivityViewer />
+                </DashboardLayout>
+              </ProtectedRoute>
+            }
+          />
+
+          <Route
+            path="/hierarchy/test"
+            element={
+              <ProtectedRoute>
+                <DashboardLayout>
+                  <TestHierarchy />
                 </DashboardLayout>
               </ProtectedRoute>
             }
