@@ -83,8 +83,8 @@ async function testAuthentication() {
       password: TEST_PASSWORD
     });
 
-    authToken = loginResponse.data.token;
-    testData.userId = loginResponse.data.user.id;
+    authToken = loginResponse.data.data.token;
+    testData.userId = loginResponse.data.data.user.id;
     console.log('  ✓ Authentication successful');
     
   } catch (error) {

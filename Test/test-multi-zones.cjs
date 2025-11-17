@@ -1,5 +1,5 @@
 const FormData = require('form-data');
-const fetch = require('node-fetch');
+const axios = require('axios');
 
 async function testMultiZoneContent() {
   try {
@@ -22,15 +22,14 @@ async function testMultiZoneContent() {
     
     console.log('Sending test content with zones:', testZoneIds);
     
-    const response = await fetch('http://localhost:3001/api/content', {
-      method: 'POST',
+    const response = await axios.post('http://localhost:3001/api/content', formData, {
       headers: {
-        'Authorization': 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VySWQiOiJ1MTc2MDAwOTk1MDI3MyIsImVtYWlsIjoiZGFzdW4uc2FuY2hpdGhhNTBAZ21haWwuY29tIiwiaWF0IjoxNzI4NTkzMzg1LCJleHAiOjE3Mjg2Nzk3ODV9.PZ4UvMN3PUHOSoG3R2vGF61rHfD4_7nwlWNKLW9K7T4'
-      },
-      body: formData
+        'Authorization': 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VySWQiOiJ1MTc2MDAwOTk1MDI3MyIsImVtYWlsIjoiZGFzdW4uc2FuY2hpdGhhNTBAZ21haWwuY29tIiwiaWF0IjoxNzI4NTkzMzg1LCJleHAiOjE3Mjg2Nzk3ODV9.PZ4UvMN3PUHOSoG3R2vGF61rHfD4_7nwlWNKLW9K7T4',
+        ...formData.getHeaders()
+      }
     });
     
-    const result = await response.json();
+    const result = response.data;
     console.log('Response:', result);
     
   } catch (error) {

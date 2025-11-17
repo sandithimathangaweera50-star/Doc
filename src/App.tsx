@@ -26,6 +26,8 @@ import { TeamDetails } from './pages/hierarchy/TeamDetails';
 import { BranchManagement } from './pages/hierarchy/BranchManagement';
 import { ActivityViewer } from './pages/hierarchy/ActivityViewer';
 import { TestHierarchy } from './pages/hierarchy/TestHierarchy';
+import ReportsModule from './components/reports/ReportsModuleNew.jsx';
+import AttendanceModule from './components/Attendance/AttendanceModule.jsx';
 
 function App() {
   return (
@@ -136,6 +138,22 @@ function App() {
             <ProtectedRoute>
               <AndroidPageWrapper title="Team Management">
                 <TeamManagement />
+              </AndroidPageWrapper>
+            </ProtectedRoute>
+          } />
+
+          <Route path="/android/reports" element={
+            <ProtectedRoute permission="reports.view_own">
+              <AndroidPageWrapper title="Reports">
+                <ReportsModule />
+              </AndroidPageWrapper>
+            </ProtectedRoute>
+          } />
+
+          <Route path="/android/attendance" element={
+            <ProtectedRoute permission="see_attendance">
+              <AndroidPageWrapper title="Attendance">
+                <AttendanceModule />
               </AndroidPageWrapper>
             </ProtectedRoute>
           } />
@@ -312,6 +330,28 @@ function App() {
               <ProtectedRoute>
                 <DashboardLayout>
                   <TestHierarchy />
+                </DashboardLayout>
+              </ProtectedRoute>
+            }
+          />
+
+          <Route
+            path="/reports"
+            element={
+              <ProtectedRoute permission="reports.view_own">
+                <DashboardLayout>
+                  <ReportsModule />
+                </DashboardLayout>
+              </ProtectedRoute>
+            }
+          />
+
+          <Route
+            path="/attendance"
+            element={
+              <ProtectedRoute permission="see_attendance">
+                <DashboardLayout>
+                  <AttendanceModule />
                 </DashboardLayout>
               </ProtectedRoute>
             }

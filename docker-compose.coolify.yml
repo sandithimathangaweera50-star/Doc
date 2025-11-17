@@ -1,0 +1,47 @@
+version: '3.8'
+
+services:
+  backend:
+    image: sum2046/lolc-backend:latest
+    environment:
+      - DB_HOST=lolc-mysql
+      - DB_PORT=3306
+      - DB_USER=root
+      - DB_PASSWORD=${DB_PASSWORD}
+      - DB_NAME=lolc
+      - VITE_JWT_SECRET=${VITE_JWT_SECRET}
+      - PORT=3001
+      - NODE_ENV=production
+    ports:
+      - "3001:3001"
+    depends_on:
+      lolc-mysql:
+        condition: service_healthy
+    networks:
+      - lolc-network
+    restart: unless-stopped
+
+  lolc-mysql:
+    image: mysql:8
+    environment:
+      - MYSQL_ROOT_PASSWORD=${DB_PASSWORD}
+      - MYSQL_DATABASE=lolc
+      - MYSQL_USER=mysql
+      - MYSQL_PASSWORD=${DB_PASSWORD}
+    volumes:
+      - mysql_data:/var/lib/mysql
+    networks:
+      - lolc-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${DB_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+networks:
+  lolc-network:
+    driver: bridge
+
+volumes:
+  mysql_data:

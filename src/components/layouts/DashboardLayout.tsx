@@ -16,6 +16,8 @@ import {
   Cog,
   Building2,
   UserCheck,
+  BarChart3,
+  Calendar,
 } from 'lucide-react';
 import { Button } from '../ui/Button';
 
@@ -37,6 +39,8 @@ export function DashboardLayout({ children }: DashboardLayoutProps) {
   const navigation = [
     { name: 'Dashboard', href: '/dashboard', icon: Home, permission: null },
     { name: 'Activity Log', href: '/activity-log', icon: Activity, permission: null },
+    { name: 'Reports', href: '/reports', icon: BarChart3, permission: 'reports.view_own' },
+    { name: 'Attendance', href: '/attendance', icon: Calendar, permission: 'see_attendance' },
     { name: 'Organization Hierarchy', href: '/hierarchy', icon: Building2, permission: null },
     { name: 'Team Management', href: '/hierarchy/teams', icon: UserCheck, permission: null },
     { name: 'Branch Management', href: '/hierarchy/branches', icon: Building2, permission: null },
